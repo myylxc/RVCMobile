@@ -13,7 +13,7 @@
 
 ---
 
-## 一、功能特性（当前最新 v1.0.12）
+## 一、功能特性（当前最新 v1.0.13）
 
 1. **原生一键 AI 翻唱流水线**：PyMSS 分离人声/伴奏 → 官方 `infer.cli` 低内存分段音色转换 → 人声/伴奏对齐混音与防削波 → 输出 wav / mp3 / flac / m4a。
 2. **原版低内存分段推理（保留官方 `--low-vram`）**：分段时长可选 10s / 15s（默认）/ 20s / 30s，段间自动重叠衔接，适合手机运行内存。
@@ -31,20 +31,26 @@
 8. **proot 终端与自检**：可直接执行 guest 内 bash 命令、查看完整日志、切换 `PROOT_NO_SECCOMP=1` 兼容国产 ROM。
 9. **小体积增量更新通道**：
    - **几 KB～几 MB 脚本补丁 zip**：替换 `opt/rvc/` 下 Python 脚本 / site-packages / `proot_extra.conf`（SHA-256 校验 + 原子替换）。
-   - **约 1.5MB 同签名精简覆盖 APK**：更新 Java 界面与运行时脚本而无需重新下载几 GB 离线资源。
+   - **约 1.66MB 同签名精简覆盖 APK**：更新 Java 界面与运行时脚本而无需重新下载几 GB 离线资源。
+10. **ONNX 合成器模型转换（模型页）**：把 `.pth` 声码器动态导出为 ONNX 图（支持 v1/v2、F0/nono），内置导出与 ORT 自检、模型哈希秒复用；短内容合成通常比分段 PyTorch 更快（桌面短块约 1.15～1.29×，真机 ARM 以实测为准）。
+11. **应用内开启 QNN NPU / NNAPI 加速**：AI翻唱与实时变声可选 `ONNX + 宿主 QNN NPU` 或 `宿主 NNAPI`。宿主进程内调用官方 `addQnn` Execution Provider，通过带 token 的本机 socket 桥与 proot Python 互通；若 QNN 不可用会自动明确回退 CPU 并在日志标注实际后端（绝不虚报）。高通专有 `libQnnHtp.so` 等库因专有许可证**不随仓库分发**，需在「模型」页导入你自己合法获取的高通 QNN SDK zip。
+12. **实时变声（新页签，方案 A + 方案 B）**：
+    - 方案 B：低延迟 WSOLA 变调 + 共振峰近似 DSP（无需模型，几十毫秒级块处理）。
+    - 方案 A：RVC HuBERT + AstraF0 + ONNX 合成器实时音色变声（可选 ONNX CPU / QNN / NNAPI，延迟以真机实测 RTF 为准）。
+    - 支持耳返开关、实时录音 WAV 试听与导出、`127.0.0.1` 外部 PCM16 推流端口。首次启动请授予「麦克风」权限。
 
 ---
 
 ## 二、下载与安装（GitHub Releases）
 
-打开本仓库 **Releases** 页下载最新版本（例如 `v1.0.12`）附件。
+打开本仓库 **Releases** 页下载最新版本（`v1.0.13`）附件。
 
 ### 为什么 Release 里放的是 6 个 `.tar.xz` 分卷而不是单个“全量 APK”？
 
 GitHub Release **单个附件大小上限为 2 GiB**，而内置全部 Ubuntu rootfs + Conda + PyTorch + 官方预训练底模 + HuBERT + AstraF0 + PyMSS 分离模型的完整 APK 约 **2.98 GB**，超过平台单文件上限无法直传。
 
 因此 Release 提供的是**完全等价的离线内容**（App 内解包后会逐文件解包到同一目录并做 **SHA-256 强校验**）：
-- 最新版精简 APK（约 1.5MB）：`RVCMobile-v1.0.12-thin-update-arm64.apk`
+- 最新版精简 APK（约 1.5MB）：`RVCMobile-v1.0.13-thin-update-arm64.apk`
 - 6 个离线资源分卷（每个 0.8MB～1.13GB，均符合 2 GiB 限制）：
   - `01-system-rootfs.tar.xz`（Ubuntu 24.04 ARM64 + Conda Python 3.12 + PyTorch 2.4.1 + ffmpeg）
   - `02-rvc-app.tar.xz`（官方 RVC 源码）
@@ -149,7 +155,7 @@ python3 build-scripts/build_apk.py \
 
 > 私钥文件（`.pk8` / `.jks` / `.keystore`）请放在仓库目录之外妥善保管，切勿提交到公开仓库。
 
-默认输出在 `../dist/RVC_AI翻唱-v1.0.12-thin-update-arm64.apk`（上传到 Release 的正式附件统一使用纯英文文件名 `RVCMobile-v1.0.12-thin-update-arm64.apk`，内容完全相同）。
+默认输出在 `../dist/RVC_AI翻唱-v1.0.13-thin-update-arm64.apk`（上传到 Release 的正式附件统一使用纯英文文件名 `RVCMobile-v1.0.13-thin-update-arm64.apk`，内容完全相同）。
 
 ### 2. 构建离线资源分卷与全量包（完整复现）
 
@@ -186,6 +192,7 @@ python3 build-scripts/build_patch.py \
 - **第三方组件许可证各自适用**，详见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)，主要包括：
   - **Termux proot**：GPL-2.0-or-later / GPL-3.0（对应上游源码与 Termux 构建仓库链接见 `THIRD_PARTY_NOTICES.md`）；libtalloc：LGPL-3.0+；libandroid-shmem：ISC/MIT。
   - **Ubuntu 24.04 / ffmpeg 等系统组件**：GPL / LGPL 等（版权文件保留在 rootfs `/usr/share/doc/<包名>/copyright`）。
+  - **ONNX Runtime 1.23.2（MIT，Microsoft）**：详见 `THIRD_PARTY_NOTICES.md`；**高通 QNN SDK 为高通专有许可证**，本仓库不内置其原生库，需用户自行合法导入。
   - **Python 3.12（PSF）**、**PyTorch（BSD-3-Clause）**、Transformers / Gradio（Apache-2.0）、PyMSS、HuBERT / AstraF0 等：各自遵循其上游许可证与声明。
   - **Java 打包依赖**（Apache Commons Compress / IO / Codec / Lang3 为 Apache-2.0，XZ for Java 为 Public Domain）。
 

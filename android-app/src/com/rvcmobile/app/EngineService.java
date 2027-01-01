@@ -84,6 +84,10 @@ public class EngineService extends Service {
     public volatile boolean webUiRunning = false;
     public volatile String webUiUrl = "";
     public volatile String currentSegmentsDir = "";
+    public static volatile EngineService sInstance;
+    private volatile OrtBridge ortBridge;
+    private volatile Process onnxExportProcess;
+    private volatile boolean onnxExportRunning = false;
     private volatile boolean autoOpenWebUi = false;
     private PowerManager.WakeLock wakeLock;
 
@@ -115,6 +119,7 @@ public class EngineService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        sInstance = this;
         rootfs = new File(getFilesDir(), "rvc-rootfs");
         rvcDir = new File(rootfs, "opt/rvc/RVC");
         sharedDir = new File(getFilesDir(), "shared");
@@ -145,6 +150,8 @@ public class EngineService extends Service {
     }
 
     @Override public void onDestroy() {
+        sInstance = null;
+        if (ortBridge != null) { try { ortBridge.stopServer(); } catch (Throwable ignored) {} }
         stopWebUi();
         cancelTask();
         taskExecutor.shutdownNow();
@@ -692,6 +699,8 @@ public class EngineService extends Service {
         taskCancel = true;
         Process p = taskProcess;
         if (p != null) killProcessTree(p);
+        Process ep = onnxExportProcess;
+        if (ep != null) killProcessTree(ep);
     }
 
     public void runSelfCheckAsync() {
@@ -793,7 +802,7 @@ public class EngineService extends Service {
         return a;
     }
 
-    private Map<String, String> prootOuterEnv() {
+    Map<String, String> prootOuterEnv() {
         Map<String, String> env = new HashMap<>();
         String nl = nativeLibDir.getAbsolutePath();
         env.put("LD_LIBRARY_PATH", nl);
@@ -1010,6 +1019,8 @@ public class EngineService extends Service {
                 getPrefs().edit().putString("lastSegmentsDir", currentSegmentsDir).putString("currentJobId", jobId).apply();
 
                 String format = String.valueOf(params.getOrDefault("format", "wav"));
+                String synthBackend = String.valueOf(params.getOrDefault("synthBackend", "pytorch"));
+                if (synthBackend == null || "null".equals(synthBackend) || synthBackend.isEmpty()) synthBackend = "pytorch";
                 // Persist job metadata so unfinished tasks can be resumed even after process kill or App restart.
                 try {
                     JSONObject m = new JSONObject();
@@ -1027,6 +1038,7 @@ public class EngineService extends Service {
                     m.put("format", format);
                     m.put("skipSeparation", Boolean.TRUE.equals(params.get("skipSeparation")));
                     m.put("segSec", params.getOrDefault("segSec", 15));
+                    m.put("synthBackend", synthBackend);
                     m.put("startTime", startTime);
                     m.put("updatedTime", System.currentTimeMillis());
                     File mf = new File(hostJobDir, "job_meta.json");
@@ -1035,6 +1047,29 @@ public class EngineService extends Service {
                     if (!mtmp.renameTo(mf)) writeSmallText(mf, m.toString());
                 } catch (Throwable me) {
                     log("写入任务元数据警告：" + me.getMessage());
+                }
+
+                int hostOrtPort = 0;
+                String hostOrtToken = "";
+                String onnxGuestPath = "";
+                if (!"pytorch".equals(synthBackend)) {
+                    log("声码器后端：" + synthBackend + "，正在检查/导出 ONNX 合成器（哈希一致则秒过）…");
+                    File onnxFile = ensureOnnxModelForPth(model);
+                    if (onnxFile == null || !onnxFile.isFile()) throw new IOException("ONNX 合成器转换失败，已停止本次任务（可改回官方 PyTorch 后端重试）");
+                    onnxGuestPath = "/mnt/rvc/onnx_models/" + onnxFile.getName();
+                    if ("onnx_qnn".equals(synthBackend) || "onnx_nnapi".equals(synthBackend)) {
+                        OrtBridge br = getOrtBridge();
+                        if (!br.isEngineInstalled()) {
+                            log("宿主加速引擎尚未安装，正在自动下载（约 7.2MB）…");
+                            br.downloadAndInstallEngine();
+                        }
+                        br.startServer();
+                        hostOrtPort = br.getPort();
+                        hostOrtToken = br.getToken();
+                        if ("onnx_qnn".equals(synthBackend) && !br.isQnnBackendInstalled()) {
+                            log("提示：尚未导入高通 QNN SDK 的 libQnnHtp.so；若 QNN 初始化失败会明确回退 CPU 并在日志说明。");
+                        }
+                    }
                 }
 
                 List<String> guest = new ArrayList<>();
@@ -1052,6 +1087,9 @@ public class EngineService extends Service {
                 guest.add("--threads"); guest.add(String.valueOf(getPrefs().getInt("threads", defaultThreads())));
                 guest.add("--segment-sec"); guest.add(String.valueOf(params.getOrDefault("segSec", 15)));
                 guest.add("--result-json"); guest.add("/mnt/rvc/outputs/" + jobId + "/result.json");
+                guest.add("--synth-backend"); guest.add(synthBackend);
+                if (onnxGuestPath.length() > 0) { guest.add("--onnx-model"); guest.add(onnxGuestPath); }
+                if (hostOrtPort > 0) { guest.add("--host-ort-port"); guest.add(String.valueOf(hostOrtPort)); guest.add("--host-ort-token"); guest.add(hostOrtToken); }
                 if (Boolean.TRUE.equals(params.get("skipSeparation"))) guest.add("--skip-separation");
                 if (accompInputName != null && !accompInputName.isEmpty() && new File(inputsDir, accompInputName).isFile()) {
                     guest.add("--accompaniment"); guest.add("/mnt/rvc/inputs/" + new File(accompInputName).getName());
@@ -1059,6 +1097,7 @@ public class EngineService extends Service {
 
                 ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
                 pb.environment().putAll(prootOuterEnv());
+                pb.environment().put("RVC_HOST_SHARED_DIR", sharedDir.getAbsolutePath());
                 pb.redirectErrorStream(true);
                 Process p = pb.start();
                 taskProcess = p;
@@ -1183,6 +1222,7 @@ public class EngineService extends Service {
         p.put("format", m.optString("format", "wav"));
         p.put("skipSeparation", m.optBoolean("skipSeparation", false));
         p.put("segSec", m.optInt("segSec", 15));
+        p.put("synthBackend", m.optString("synthBackend", "pytorch"));
         startCover(p);
     }
 
@@ -1330,7 +1370,7 @@ public class EngineService extends Service {
 
     /** Copies bundled Python pipeline scripts from APK assets into rootfs so thin updates refresh scripts too. */
     public void syncRuntimeScripts() {
-        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py"};
+        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py"};
         File dir = new File(rootfs, "opt/rvc/scripts");
         dir.mkdirs();
         byte[] buf = new byte[16384];
@@ -1343,9 +1383,9 @@ public class EngineService extends Service {
         }
         // One-time migration at v1.0.10: speed/FTZ/diag hooks are now built-in; discard old speed1 overlay
         // so it cannot overwrite segment preview + resume scripts.
-        if (getPrefs().getInt("scriptSyncVer", 0) < 10) {
+        if (getPrefs().getInt("scriptSyncVer", 0) < 11) {
             deleteQuietly(new File(getFilesDir(), "patch_overlay/opt/rvc/scripts"));
-            getPrefs().edit().putInt("scriptSyncVer", 10).apply();
+            getPrefs().edit().putInt("scriptSyncVer", 11).apply();
         }
         applyScriptOverlay(new File(getFilesDir(), "patch_overlay/opt/rvc/scripts"), dir);
         // Keep official pipeline.py synced with configurable low_vram segment duration (reads RVC_LOW_VRAM_SEG_SEC).
@@ -1385,7 +1425,99 @@ public class EngineService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    private SharedPreferences getPrefs() { return getSharedPreferences("rvc_prefs", Context.MODE_PRIVATE); }
+    // --- ONNX synthesizer conversion & host QNN/NNAPI bridge management ---
+    public OrtBridge getOrtBridge() {
+        if (ortBridge == null) {
+            synchronized (this) {
+                if (ortBridge == null) {
+                    ortBridge = new OrtBridge(this, new OrtBridge.Logger() {
+                        @Override public void onLog(String line) { log(line); }
+                    });
+                }
+            }
+        }
+        return ortBridge;
+    }
+
+    public File getOnnxModelsDir() {
+        File d = new File(sharedDir, "onnx_models");
+        d.mkdirs();
+        return d;
+    }
+
+    public File[] listOnnxModels() {
+        File[] fs = getOnnxModelsDir().listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".onnx"));
+        return fs == null ? new File[0] : fs;
+    }
+
+    public File onnxFileForPthName(String pthName) {
+        String base = pthName == null ? "model" : pthName;
+        if (base.toLowerCase(Locale.ROOT).endsWith(".pth")) base = base.substring(0, base.length() - 4);
+        base = safeName(base);
+        return new File(getOnnxModelsDir(), base + ".onnx");
+    }
+
+    public boolean isOnnxExportRunning() { return onnxExportRunning; }
+
+    public void exportOnnxModelAsync(String pthName) {
+        synchronized (taskLock) {
+            if (onnxExportRunning) { log("已有一个 ONNX 转换任务正在运行，请稍候"); return; }
+            onnxExportRunning = true;
+        }
+        new Thread(() -> {
+            try {
+                if (!areBundlesExtracted()) throw new IOException("请先完成离线环境初始化");
+                syncRuntimeScripts();
+                ensureOnnxModelForPth(pthName);
+            } catch (Throwable t) {
+                log("ONNX 转换失败：" + t.getMessage());
+            } finally {
+                onnxExportRunning = false;
+                notifyChanged();
+            }
+        }, "onnx-export").start();
+    }
+
+    /** Runs export_onnx_synth.py synchronously in proot (Python skips re-export if .pth SHA-256 matches sidecar). */
+    public File ensureOnnxModelForPth(String pthName) throws Exception {
+        if (pthName == null || pthName.isEmpty()) throw new IOException("未指定音色模型");
+        syncRuntimeScripts();
+        File pthHost = new File(new File(rvcDir, "assets/weights"), pthName);
+        if (!pthHost.isFile()) {
+            // Also support if pthName is just a basename somewhere in weights dir.
+            File[] found = new File(rvcDir, "assets/weights").listFiles((d, n) -> n.equals(pthName));
+            if (found != null && found.length > 0) pthHost = found[0];
+        }
+        if (!pthHost.isFile()) throw new IOException("音色模型 .pth 不存在：" + pthName);
+        File outHost = onnxFileForPthName(pthName);
+        File outDir = getOnnxModelsDir();
+        outDir.mkdirs();
+        String onnxGuest = "/mnt/rvc/onnx_models/" + outHost.getName();
+        List<String> guest = new ArrayList<>();
+        guest.add("/opt/conda/envs/rvc/bin/python"); guest.add("-u");
+        guest.add("/opt/rvc/scripts/export_onnx_synth.py");
+        guest.add("--pth"); guest.add("/opt/rvc/RVC/assets/weights/" + pthHost.getName());
+        guest.add("--out"); guest.add(onnxGuest);
+        ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
+        pb.environment().putAll(prootOuterEnv());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        onnxExportProcess = p;
+        try {
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            String line;
+            while ((line = br.readLine()) != null) {
+                log(line);
+            }
+            int code = p.waitFor();
+            if (code != 0 || !outHost.isFile()) throw new IOException("ONNX 转换进程退出码 " + code + "，请查看上方日志");
+            return outHost;
+        } finally {
+            onnxExportProcess = null;
+        }
+    }
+
+    SharedPreferences getPrefs() { return getSharedPreferences("rvc_prefs", Context.MODE_PRIVATE); }
 
     private boolean hasAsset(String path) {
         try (InputStream in = getAssets().open(path)) { return true; }

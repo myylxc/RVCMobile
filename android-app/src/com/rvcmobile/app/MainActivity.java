@@ -72,6 +72,20 @@ public class MainActivity extends Activity {
     private String segDirOverride = "";
 
     private static final int REQ_AUDIO = 101, REQ_MODEL = 102, REQ_EXPORT = 103, REQ_ACCOMP = 106;
+    private static final int REQ_ORT_ENGINE_ZIP = 110, REQ_QNN_SDK_ZIP = 111, REQ_RT_PERM = 112;
+    private String synthBackend = "pytorch";
+    private String rtSelectedPth = "";
+    private final int[] rtPitch = {0}, rtFormant = {0}, rtBlockMs = {160};
+    private Spinner rtModeSpinner, rtBackendSpinner, rtModelSpinner;
+    private CheckBox rtMonitorBox, rtRecordBox;
+    private EditText rtStreamPortEdit;
+    private TextView rtStatusText, rtStatsText, rtLastFileText;
+    private boolean pendingStartRt = false;
+    private final Runnable rtTicker = new Runnable() {
+        public void run() {
+            if (currentTab == 5) { refreshRtStatusViews(); main.postDelayed(this, 1000); }
+        }
+    };
 
     private final EngineService.Listener engineListener = new EngineService.Listener() {
         public void onLog(String line) { scheduleLogRender(); }
@@ -79,6 +93,7 @@ public class MainActivity extends Activity {
             main.post(() -> {
                 refreshHeader(); refreshEnvStatus();
                 if (currentTab == 1) { refreshHistoryList(false); refreshSegmentList(false); }
+                if (currentTab == 5) refreshRtStatusViews();
             });
         }
     };
@@ -110,6 +125,8 @@ public class MainActivity extends Activity {
         accompInputName = prefs().getString("accompInputName", "");
         accompDispName = prefs().getString("accompDispName", "");
         buildRootUi();
+        int openTabExtra = getIntent().getIntExtra("openTab", 0);
+        if (openTabExtra > 0 && openTabExtra <= 5) showTab(openTabExtra);
         Intent si = new Intent(this, EngineService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(si); else startService(si);
         bindService(si, conn, Context.BIND_AUTO_CREATE);
@@ -119,6 +136,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        main.removeCallbacks(rtTicker);
         if (player != null) { try { player.release(); } catch (Throwable ignored) {} player = null; }
         if (bound && engine != null) { engine.removeListener(engineListener); unbindService(conn); bound = false; }
         super.onDestroy();
@@ -141,7 +159,7 @@ public class MainActivity extends Activity {
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout tabs = new LinearLayout(this);
-        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端"};
+        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声"};
         for (int i = 0; i < names.length; i++) {
             final int tab = i;
             Button b = Ui.button(this, names[i], i == 0 ? Ui.ACCENT : Color.parseColor("#25304A"));
@@ -181,6 +199,7 @@ public class MainActivity extends Activity {
     }
 
     private void showTab(int tab) {
+        main.removeCallbacks(rtTicker);
         currentTab = tab;
         content.removeAllViews();
         LinearLayout col = new LinearLayout(this);
@@ -192,8 +211,10 @@ public class MainActivity extends Activity {
         else if (tab == 1) buildCoverPage(col);
         else if (tab == 2) buildModelsPage(col);
         else if (tab == 3) buildWebUiPage(col);
-        else buildTerminalPage(col);
+        else if (tab == 4) buildTerminalPage(col);
+        else buildRealtimePage(col);
         refreshHeader(); refreshEnvStatus();
+        if (currentTab == 5) { refreshRtStatusViews(); main.postDelayed(rtTicker, 1000); }
     }
 
     private Button addBtn(LinearLayout parent, String text, int color, Runnable r) {
@@ -348,6 +369,30 @@ public class MainActivity extends Activity {
         });
         c2.addView(Ui.text(this, "低内存分段时长（段越短越省运行内存，段间自动重叠衔接）", 13, Ui.MUTED));
         c2.addView(segSpinner);
+
+        final String[] sbVals = {"pytorch", "onnx_cpu", "onnx_qnn", "onnx_nnapi"};
+        String[] sbLabels = {
+            "官方 PyTorch（原版行为，最稳）",
+            "ONNX 合成器（CPU 推理，免额外原生库）",
+            "ONNX 合成器 + 宿主 QNN NPU（需高通 QNN SDK 库）",
+            "ONNX 合成器 + 宿主 NNAPI（系统硬件加速）"
+        };
+        synthBackend = prefs().getString("synthBackend", "pytorch");
+        Spinner sbSpinner = new Spinner(this);
+        ArrayAdapter<String> sbAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, sbLabels);
+        sbAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sbSpinner.setAdapter(sbAd);
+        sbSpinner.setContentDescription("声码器合成后端选择");
+        int sbSel = 0;
+        for (int i = 0; i < sbVals.length; i++) if (sbVals[i].equals(synthBackend)) sbSel = i;
+        sbSpinner.setSelection(sbSel);
+        sbSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { synthBackend = sbVals[pos]; prefs().edit().putString("synthBackend", synthBackend).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        c2.addView(Ui.text(this, "声码器合成后端（选 ONNX 会自动把所选 .pth 转为合成器 ONNX，已转换且哈希一致则秒复用）", 13, Ui.MUTED));
+        c2.addView(sbSpinner);
+        c2.addView(Ui.text(this, "说明：ONNX 合成短内容通常比原版分段 PyTorch 更快，具体提速倍数因手机芯片而异。选 QNN NPU 需先在「模型」页安装加速引擎并导入高通 QNN SDK 库（本开源包不含高通专有库）；QNN 失败会明确回退 CPU 并在日志标明，绝不假装加速生效。", 12, Ui.MUTED));
         attachIntSeek(c2, "人声增益", 200, vocalGainPct[0], p -> { vocalGainPct[0] = p; return p + "%"; });
         attachIntSeek(c2, "伴奏增益", 150, accompGainPct[0], p -> { accompGainPct[0] = p; return p + "%"; });
         col.addView(c2);
@@ -395,6 +440,7 @@ public class MainActivity extends Activity {
             p.put("protect", protectPct[0] / 100.0f); p.put("vocalGain", vocalGainPct[0] / 100.0f);
             p.put("accompGain", accompGainPct[0] / 100.0f); p.put("format", selectedFormat); p.put("skipSeparation", skipSeparation);
             p.put("segSec", prefs().getInt("segSec", 15));
+            p.put("synthBackend", synthBackend);
             p.put("accompInputName", accompInputName);
             engine.startCover(p);
         });
@@ -648,6 +694,232 @@ public class MainActivity extends Activity {
             for (File f : idx) listCard.addView(Ui.text(this, f.getName() + "（" + (f.length() / 1048576) + " MB）", 13, Ui.TEXT));
         }
         col.addView(listCard);
+
+        LinearLayout cOnnx = Ui.card(this);
+        cOnnx.addView(Ui.title(this, "ONNX 合成器模型转换（.pth → 合成器 .onnx）"));
+        cOnnx.addView(Ui.text(this, "把官方 RVC 声码器（net_g.infer 全分支）导出为动态长度 ONNX 图。已处理相对位置注意力的定长追踪问题，并用显式噪声输入替代随机算子（更适合 NPU/QNN 图编译）；实测输出与官方 .pth 推理误差约 1e-7（纯浮点舍入级）。\n支持 v1/v2、带 F0 与 nono 模型；手机端直接导出，无需联网安装 onnx 包（使用 PyTorch 内置导出 + ORT 自检）。导出文件保存在 onnx_models/ 目录，供 AI翻唱的 ONNX 后端与实时变声 A 模式使用。", 12, Ui.MUTED));
+        refreshModels();
+        final Spinner pthPick = new Spinner(this);
+        List<String> pthNames = new ArrayList<>();
+        for (File f : modelFiles) pthNames.add(f.getName());
+        ArrayAdapter<String> pa = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, pthNames.isEmpty() ? java.util.Collections.singletonList("（暂无 .pth 音色模型）") : pthNames);
+        pa.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        pthPick.setAdapter(pa);
+        pthPick.setContentDescription("选择要转换为 ONNX 的音色模型");
+        cOnnx.addView(pthPick);
+        fullBtn(cOnnx, "将所选音色转换为 ONNX 合成器", Ui.GREEN, () -> {
+            if (engine == null) return;
+            if (modelFiles.length == 0 || pthPick.getSelectedItemPosition() < 0 || pthPick.getSelectedItemPosition() >= modelFiles.length) { toast("请先导入 .pth 音色模型"); return; }
+            engine.exportOnnxModelAsync(modelFiles[pthPick.getSelectedItemPosition()].getName());
+            toast("已开始转换/校验，进度请看下方日志");
+        });
+        File[] onnxList = engine != null ? engine.listOnnxModels() : new File[0];
+        if (onnxList.length == 0) {
+            cOnnx.addView(Ui.text(this, "尚未生成 ONNX 合成器模型。", 13, Ui.TEXT));
+        } else {
+            for (File of : onnxList) {
+                LinearLayout r = Ui.row(this);
+                TextView t = Ui.text(this, of.getName() + "\n" + String.format(Locale.CHINA, "%.1f MB", of.length() / 1048576.0), 13, Ui.TEXT);
+                r.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                Button del = Ui.button(this, "删除", Color.parseColor("#7A3345"));
+                del.setTextSize(12);
+                del.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("删除 " + of.getName() + "？").setPositiveButton("删除", (d, w) -> { File side = new File(of.getAbsolutePath() + ".json"); side.delete(); of.delete(); showTab(2); }).setNegativeButton("取消", null).show());
+                r.addView(del);
+                cOnnx.addView(r);
+            }
+        }
+        col.addView(cOnnx);
+
+        LinearLayout cQnn = Ui.card(this);
+        cQnn.addView(Ui.title(this, "应用内 QNN API / NNAPI 加速设置"));
+        TextView qSt = Ui.text(this, engine != null ? engine.getOrtBridge().statusSummary() : "引擎连接中…", 13, Ui.TEXT);
+        cQnn.addView(qSt);
+        cQnn.addView(Ui.text(this, "原理：宿主 Android 进程内直接调用官方 ONNX Runtime QNN Execution Provider API（addQnn）挂载 libQnnHtp.so 到高通 NPU（HTP），NNAPI 选项挂载系统 NNAPI。\n1）先安装「加速引擎」（含支持 QNN 的原生 ORT 库，约 7.2MB，保持精简 APK 小体积）。\n2）QNN NPU 还需要高通 QNN SDK 的专有原生库（libQnnHtp.so 及对应芯片的 Skel 库）。因高通专有许可证限制，本开源仓库不内置这些库，请从你自己的高通官方 QNN SDK 中选择打包 zip 后导入（也支持直接选完整 SDK zip，会自动筛出 Android ARM64 与 Hexagon 的 .so）。", 12, Ui.MUTED));
+        fullBtn(cQnn, "在线下载加速引擎（约 7.2MB）", Ui.ACCENT, () -> {
+            if (engine == null) return;
+            toast("开始后台下载加速引擎…");
+            new Thread(() -> {
+                try {
+                    final String msg = engine.getOrtBridge().downloadAndInstallEngine();
+                    main.post(() -> { toast(msg); if (currentTab == 2) showTab(2); });
+                } catch (Throwable t) {
+                    main.post(() -> toast("下载失败：" + t.getMessage() + "（可手动下载 Release 的 ort-qnn-engine-arm64.zip 后用本地导入）"));
+                }
+            }).start();
+        });
+        fullBtn(cQnn, "从本地 zip 导入加速引擎", Ui.GREEN, () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("*/*");
+            startActivityForResult(it, REQ_ORT_ENGINE_ZIP);
+        });
+        fullBtn(cQnn, "导入高通 QNN SDK 库 zip（含 libQnnHtp.so）", Ui.ACCENT, () -> {
+            new AlertDialog.Builder(this).setTitle("导入高通 QNN SDK 原生库")
+                .setMessage("高通 QNN SDK 受高通专有许可证约束，需由你自行合法获取并遵守其许可条款。\n\n建议把 SDK 中 lib/aarch64-android 下的 .so 以及所用芯片对应的 hexagon-vxx Skel 库（如 libQnnHtpV68/V69/V73/V75/V79Skel.so）与 libcdsprpc.so 打包成 zip（或直接选官方完整 zip，会自动过滤 .so）。")
+                .setPositiveButton("选择 zip 导入", (d, w) -> {
+                    Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("*/*");
+                    startActivityForResult(it, REQ_QNN_SDK_ZIP);
+                }).setNegativeButton("取消", null).show();
+        });
+        fullBtn(cQnn, "刷新加速引擎状态", Color.parseColor("#25304A"), () -> { if (engine != null) { engine.getOrtBridge(); } showTab(2); });
+        col.addView(cQnn);
+    }
+
+    private void buildRealtimePage(LinearLayout col) {
+        refreshModels();
+        LinearLayout c1 = Ui.card(this);
+        c1.addView(Ui.title(this, "实时变声（方案 A + 方案 B）"));
+        c1.addView(Ui.text(this, "• 方案 B（低延迟 DSP）：WSOLA 实时变调 + 共振峰偏移，纯信号处理、不需要模型，延迟约几十毫秒，适合说话变声。\n• 方案 A（RVC 音色变声）：HuBERT 特征 + AstraF0 音高 + ONNX 合成器（可选 ONNX CPU / 宿主 QNN NPU / NNAPI），音色变成所选模型，但计算量大，延迟通常在 1 秒级（以真机实测为准），适合慢节奏对话/翻唱。\n• 默认关闭本地外放耳返（防止外放啸叫），转换后声音会实时录音保存，并可通过外部 PCM 推流端口输出。", 12, Ui.MUTED));
+
+        rtModeSpinner = new Spinner(this);
+        String[] mLabels = {"方案 B：低延迟 DSP 变调/共振峰（免音色模型，延迟最低）", "方案 A：RVC 音色实时变声（HuBERT + F0 + ONNX）"};
+        ArrayAdapter<String> mAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, mLabels);
+        mAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        rtModeSpinner.setAdapter(mAd);
+        rtModeSpinner.setContentDescription("选择实时变声方案 A 或方案 B");
+        c1.addView(rtModeSpinner);
+
+        String[] names = new String[modelFiles.length];
+        for (int i = 0; i < modelFiles.length; i++) names[i] = modelFiles[i].getName();
+        rtModelSpinner = new Spinner(this);
+        ArrayAdapter<String> aAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, modelFiles.length > 0 ? names : new String[]{"（暂无 .pth，请先去模型页导入）"});
+        aAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        rtModelSpinner.setAdapter(aAd);
+        rtModelSpinner.setContentDescription("方案 A 使用的音色模型（选择 .pth）");
+        int selM = 0;
+        for (int i = 0; i < names.length; i++) if (names[i].equals(rtSelectedPth)) selM = i;
+        rtModelSpinner.setSelection(selM);
+        rtModelSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
+                if (modelFiles.length > 0 && pos >= 0 && pos < modelFiles.length) rtSelectedPth = modelFiles[pos].getName();
+            }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        c1.addView(Ui.text(this, "音色模型（方案 A 使用；若尚未转 ONNX 开始时会自动先转换）", 13, Ui.MUTED));
+        c1.addView(rtModelSpinner);
+
+        rtBackendSpinner = new Spinner(this);
+        String[] bLabels = {"合成后端：ONNX Runtime CPU（proot 内直接跑，最省心）", "合成后端：宿主 QNN NPU（需先装加速引擎+QNN SDK 库）", "合成后端：宿主 NNAPI（系统硬件加速）"};
+        ArrayAdapter<String> bAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, bLabels);
+        bAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        rtBackendSpinner.setAdapter(bAd);
+        rtBackendSpinner.setContentDescription("方案 A 的 ONNX 推理后端");
+        c1.addView(rtBackendSpinner);
+        attachIntSeek(c1, "变调（半音）", 24, rtPitch[0] + 12, p -> { rtPitch[0] = p - 12; return String.valueOf(p - 12); });
+        attachIntSeek(c1, "共振峰偏移（半音，方案 B 生效；音色改变粗细）", 24, rtFormant[0] + 12, p -> { rtFormant[0] = p - 12; return String.valueOf(p - 12); });
+        attachIntSeek(c1, "处理块长 ms（DSP 建议 60-100，方案 A 建议 120-240）", 300, rtBlockMs[0], p -> { rtBlockMs[0] = Math.max(40, p); return rtBlockMs[0] + " ms"; });
+        col.addView(c1);
+
+        LinearLayout c2 = Ui.card(this);
+        c2.addView(Ui.title(this, "输出、录音与权限"));
+        rtMonitorBox = Ui.check(this, "开启本地扬声器/耳机耳返（外放容易啸叫，建议戴耳机）", prefs().getBoolean("rtMonitor", false));
+        rtMonitorBox.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("rtMonitor", v).apply());
+        c2.addView(rtMonitorBox);
+        rtRecordBox = Ui.check(this, "实时保存转换后的人声为 WAV 文件", prefs().getBoolean("rtRecord", true));
+        rtRecordBox.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("rtRecord", v).apply());
+        c2.addView(rtRecordBox);
+        rtStreamPortEdit = Ui.edit(this, "外部 PCM 推流端口（0=关闭，如 17890）");
+        rtStreamPortEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        rtStreamPortEdit.setText(prefs().getString("rtStreamPort", "0"));
+        rtStreamPortEdit.setContentDescription("外部 PCM 推流端口，填 0 关闭");
+        c2.addView(rtStreamPortEdit);
+        c2.addView(Ui.text(this, "外部推流说明：开启后服务监听 127.0.0.1:端口，客户端连上先收到一行 \"RVC_PCM16_48000\\n\"，随后持续收到实时转换后的 48kHz 单声道 PCM16 裸数据，可用于对接虚拟麦或自写转发工具。", 12, Ui.MUTED));
+        fullBtn(c2, "授予麦克风录音权限", Ui.ACCENT, () -> {
+            if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_RT_PERM);
+            } else toast("麦克风权限已授予");
+        });
+        col.addView(c2);
+
+        LinearLayout c3 = Ui.card(this);
+        c3.addView(Ui.title(this, "运行状态"));
+        rtStatusText = Ui.text(this, "", 14, Ui.TEXT);
+        rtStatsText = Ui.text(this, "", 12, Ui.MUTED);
+        rtLastFileText = Ui.text(this, "", 12, Ui.MUTED);
+        c3.addView(rtStatusText); c3.addView(rtStatsText); c3.addView(rtLastFileText);
+        col.addView(c3);
+
+        fullBtn(col, "开始实时变声", Ui.GREEN, this::startRealtimeVoiceNow);
+        fullBtn(col, "停止实时变声", Color.parseColor("#A63B4F"), () -> {
+            Intent it = new Intent(this, RealtimeVoiceService.class);
+            it.setAction(RealtimeVoiceService.ACTION_STOP);
+            startService(it);
+            statusTextSafe("正在停止实时变声…");
+        });
+        fullBtn(col, "试听最近实时录音", Ui.ACCENT, () -> {
+            String p = lastRtFile();
+            playFile(p, "最近实时变声录音");
+        });
+        fullBtn(col, "导出最近实时录音", Ui.GREEN, () -> {
+            String p = lastRtFile();
+            if (p == null || p.isEmpty()) toast("还没有生成实时录音");
+            else exportFile(p, "实时变声录音.wav");
+        });
+    }
+
+    private void statusTextSafe(String s) { if (rtStatusText != null) rtStatusText.setText(s); }
+
+    private String lastRtFile() {
+        String p = RealtimeVoiceService.lastRecordingPath;
+        if (p == null || p.isEmpty()) p = prefs().getString("lastRtRecording", "");
+        return p;
+    }
+
+    private void refreshRtStatusViews() {
+        if (rtStatusText != null) rtStatusText.setText("状态：" + RealtimeVoiceService.statusText + (RealtimeVoiceService.running ? "" : "（当前未运行）"));
+        if (rtStatsText != null) rtStatsText.setText("指标：" + RealtimeVoiceService.statsText + " · 已处理 " + (RealtimeVoiceService.framesProcessed / 48000.0f) + " 秒音频");
+        if (rtLastFileText != null) {
+            String f = lastRtFile();
+            rtLastFileText.setText("最近实时录音：" + (f.isEmpty() ? "暂无" : f));
+        }
+    }
+
+    private void startRealtimeVoiceNow() {
+        if (engine == null) { toast("引擎服务连接中，请稍候"); return; }
+        if (!engine.areBundlesExtracted()) { toast("请先在「环境」页完成离线初始化"); return; }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingStartRt = true;
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_RT_PERM);
+            toast("需要麦克风权限，请在弹窗中允许后自动开始");
+            return;
+        }
+        boolean isOnnxMode = rtModeSpinner != null && rtModeSpinner.getSelectedItemPosition() == 1;
+        if (isOnnxMode) {
+            if (modelFiles.length == 0) { toast("方案 A 需要先导入一个 .pth 音色模型"); showTab(2); return; }
+        }
+        int pitchS = rtPitch[0], formantS = rtFormant[0], blockMs = rtBlockMs[0];
+        int modePos = rtModeSpinner != null ? rtModeSpinner.getSelectedItemPosition() : 0;
+        int backPos = rtBackendSpinner != null ? rtBackendSpinner.getSelectedItemPosition() : 0;
+        String backend = backPos == 1 ? "onnx_qnn" : (backPos == 2 ? "onnx_nnapi" : "onnx_cpu");
+        int port = 0;
+        try { port = Integer.parseInt(rtStreamPortEdit.getText().toString().trim()); } catch (Throwable ignored) {}
+        if (port < 0 || port > 65535) port = 0;
+        prefs().edit().putString("rtStreamPort", String.valueOf(port)).apply();
+
+        Intent it = new Intent(this, RealtimeVoiceService.class);
+        it.setAction(RealtimeVoiceService.ACTION_START);
+        it.putExtra("mode", modePos == 1 ? "onnx" : "dsp");
+        it.putExtra("pthName", modelFiles.length > 0 && rtModelSpinner.getSelectedItemPosition() >= 0 && rtModelSpinner.getSelectedItemPosition() < modelFiles.length ? modelFiles[rtModelSpinner.getSelectedItemPosition()].getName() : "");
+        it.putExtra("backend", backend);
+        it.putExtra("pitchSemi", pitchS);
+        it.putExtra("formantSemi", formantS);
+        it.putExtra("blockMs", modePos == 1 ? Math.max(100, blockMs) : Math.max(40, blockMs));
+        it.putExtra("extraMs", 700);
+        it.putExtra("monitor", rtMonitorBox != null && rtMonitorBox.isChecked());
+        it.putExtra("record", rtRecordBox == null || rtRecordBox.isChecked());
+        it.putExtra("extStreamPort", port);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(it); else startService(it);
+        toast("正在启动实时变声，模型加载与 QNN 编译进度请见日志");
+        statusTextSafe("正在启动…");
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RT_PERM) {
+            boolean ok = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (ok && pendingStartRt) { pendingStartRt = false; startRealtimeVoiceNow(); }
+            else if (!ok) { pendingStartRt = false; toast("未授予麦克风权限，无法采集实时声音"); }
+        }
     }
 
     private void buildWebUiPage(LinearLayout col) {
@@ -818,6 +1090,32 @@ public class MainActivity extends Activity {
                 }
                 main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); });
             }).start();
+        } else if (requestCode == REQ_ORT_ENGINE_ZIP) {
+            Uri u = data.getData();
+            if (u != null && engine != null) {
+                toast("正在导入加速引擎 zip…");
+                new Thread(() -> {
+                    try (InputStream in = getContentResolver().openInputStream(u)) {
+                        final String msg = engine.getOrtBridge().installEngineFromZip(in);
+                        main.post(() -> { new AlertDialog.Builder(this).setTitle("加速引擎安装成功").setMessage(msg).setPositiveButton("好的", null).show(); if (currentTab == 2) showTab(2); });
+                    } catch (Throwable t) {
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("加速引擎导入失败").setMessage(String.valueOf(t.getMessage())).setPositiveButton("关闭", null).show());
+                    }
+                }).start();
+            }
+        } else if (requestCode == REQ_QNN_SDK_ZIP) {
+            Uri u = data.getData();
+            if (u != null && engine != null) {
+                toast("正在扫描并导入 QNN 原生库…");
+                new Thread(() -> {
+                    try (InputStream in = getContentResolver().openInputStream(u)) {
+                        final String msg = engine.getOrtBridge().installQnnSdkZip(in);
+                        main.post(() -> { new AlertDialog.Builder(this).setTitle("QNN 库导入结果").setMessage(msg).setPositiveButton("好的", null).show(); if (currentTab == 2) showTab(2); });
+                    } catch (Throwable t) {
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("QNN 库导入失败").setMessage(String.valueOf(t.getMessage())).setPositiveButton("关闭", null).show());
+                    }
+                }).start();
+            }
         } else if (requestCode == REQ_EXPORT) {
             Uri dst = data.getData();
             String src = prefs().getString("pendingExportSrc", prefs().getString("lastOutput", ""));

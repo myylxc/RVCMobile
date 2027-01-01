@@ -1,3 +1,15 @@
+## v1.0.13 (versionCode 14) 精简覆盖更新包（QNN/NNAPI 加速 · ONNX 合成器转换 · 双方案实时变声）
+
+- **模型页新增 `.pth` → ONNX 合成器转换**：新增「ONNX 合成器模型转换」卡片，手机端直接导出 RVC `net_g.infer` 全分支动态长度 ONNX 图（支持 v1/v2、F0 与 nono）。无需联网 pip 安装 `onnx` 包（使用 PyTorch 内置导出 + proot 自带 onnxruntime 试跑自检 + sidecar JSON 记录输入模型大小与 SHA-256，一致则秒复用）。解决了官方 MultiHeadAttention 相对位置编码含 Python `int()`/断言导致无法动态追踪的问题；将 `SineGen` 随机算子显式化为外部输入（`sine_noise` / `rand_ini` / `noise`），输出与官方 PyTorch 推理实测最大绝对误差约 `1e-7`（纯浮点舍入级）。
+- **AI 翻唱支持可选 ONNX 合成器后端**：翻唱页新增「声码器合成后端」下拉：官方 PyTorch（默认）、ONNX CPU、宿主 QNN NPU、宿主 NNAPI。后端标识纳入分段缓存哈希，不同后端不混用缓存；断点续推同样支持。纯 CPU 的 ONNX 后端完全在 proot 内本地 `onnxruntime` 执行，无需下载任何额外原生库；实测桌面 x86 CPU 短段声码器耗时 PyTorch 633.8ms vs ONNX 489.7ms（T=80），真机 ARM 提速幅度以实测为准。
+- **应用内开启 QNN API / NNAPI 硬件加速（宿主桥架构）**：由于 proot 内为 glibc Python 而 QNN 驱动为 Android bionic，采用宿主 Android 进程加载 `onnxruntime-android-qnn` **1.23.2** 的 `libonnxruntime.so`（QNN EP 静态内置）。通过公开 `DexClassLoader(..., librarySearchPath=engineDir, parent)` 加载独立 DEX 容器 `assets/ort-helper.jar`（内含 `OrtRunner` 与 ORT Java API 类，主 APK DEX 不重复打包 ORT 类），使 `System.loadLibrary` 在 `engineDir` 内找到原生库。proot Python 经带 token 鉴权的 `127.0.0.1` TCP socket 传输张量（连接首包认证一次 token，后续每帧仅发请求）。高通专有 `libQnnHtp.so` 等库**不随开源仓库/APK 分发**，由用户在「模型」页导入自己合法获取的高通 QNN SDK zip（自动筛选 Android ARM64 与 Hexagon `.so` 并设置 `ADSP_LIBRARY_PATH`）。**诚实回退原则**：QNN/NNAPI 建会话或推理失败时明确回退 CPU 会话，并在返回的 `usedBackend`（如 `CPU(回退)`）与 `note` 中如实说明原因，日志也会打印实际执行后端，绝不把 CPU 运行冒充 NPU 加速。
+- **新增第 6 个页签「实时变声」（方案 A + 方案 B 都做）**：
+  - **方案 B 低延迟 DSP 变声**：双颗粒 WSOLA 变调（颗粒源按块起点无漂移推进、边界交叉淡化）+ 频谱倾斜共振峰近似，无需音色模型，块长可调（默认 60ms），适合说话实时变声。
+  - **方案 A RVC 音色实时变声**：proot 内官方 HuBERT + AstraF0（`PitchExtractor`）+ ONNX 合成器（CPU / QNN / NNAPI 可选），支持选模型（未转 ONNX 自动先转），可选耳返与音高半音偏移。因手机纯 CPU 神经网络推理较重，界面实时显示每块计算耗时与 RTF，按实测呈现不承诺 1:1 超低延迟。
+  - 宿主独立前台服务 `RealtimeVoiceService`（`foregroundServiceType="microphone"`，不改动原翻唱服务类型）负责 `AudioRecord` 采集与 `AudioTrack` 耳返，按定长 PCM16 块通过 lockstep socket 与 proot `realtime_voice_server.py` 交换。支持录音保存为 WAV（停止自动回填 RIFF 长度）、试听/导出最近实时录音，以及本地 `127.0.0.1:端口` 外部 PCM 推流（头 `RVC_PCM16_48000\n` + 连续 48kHz 单声道 PCM16），便于对接外部音频转发工具。检测到翻唱任务正在运行时会拒绝启动实时变声避免抢占 CPU。
+- 精简包仍为约 1.66MB（versionCode 14，bundles.json 哈希不变，覆盖安装直接跳过 2.8GB 离线环境重解包，不卸载即可保留音色与历史记录）。
+- 本版本同时提供 `ylxc` 正式签名包与旧证书（SHA-256 `5ed0ba3c…`）覆盖签名包。
+
 ## v1.0.12 (versionCode 13) 精简覆盖更新包（GitHub Release 分发适配版）
 - 新增「选择本地离线分卷（多选 .tar.xz）」：从 GitHub Releases 下载 6 个独立 `.tar.xz` 离线资源分卷后，无需合并成全量 APK，在环境页多选这 6 个文件即可直接绑定并离线解包（按官方文件名自动匹配，先校验字节大小，解包后仍逐分卷核对 SHA-256 才写入 `.done`）。
 - 与「指定本地全量APK」「直接内置全量包」并存：已内置全量包或已绑定本地分卷的优先级处理互不冲突，老用户直接覆盖升级不影响已解包环境。

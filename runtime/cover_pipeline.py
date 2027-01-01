@@ -154,7 +154,17 @@ def convert_vocal(vocal_path, args, job_dir, stage_log):
     with open(vocal_path, "rb") as vf:
         for blk in iter(lambda: vf.read(1024 * 1024), b""):
             h_in.update(blk)
-    ns_raw = f"{h_in.hexdigest()[:16]}|{model_path.name}|{model_path.stat().st_size}|{args.pitch}|{args.protect}|{args.rms_mix_rate}|{args.resample_sr}|{args.speaker_id}|{args.segment_sec}|{args.threads}"
+    sb = getattr(args, "synth_backend", "pytorch")
+    onnx_tag = ""
+    om = getattr(args, "onnx_model", "") or ""
+    if om:
+        try:
+            _op = Path(om)
+            if _op.is_file():
+                onnx_tag = f"{om}:{_op.stat().st_size}:{_op.stat().st_mtime_ns}"
+        except Exception:
+            onnx_tag = om
+    ns_raw = f"{h_in.hexdigest()[:16]}|{model_path.name}|{model_path.stat().st_size}|{args.pitch}|{args.protect}|{args.rms_mix_rate}|{args.resample_sr}|{args.speaker_id}|{args.segment_sec}|{args.threads}|{sb}|{onnx_tag}"
     cache_dir = job_dir.parent / ".seg_cache" / hashlib.blake2b(ns_raw.encode(), digest_size=10).hexdigest()
     try:
         (job_dir / "cache_dir_name.txt").write_text(cache_dir.name, encoding="utf-8")
@@ -166,7 +176,13 @@ def convert_vocal(vocal_path, args, job_dir, stage_log):
         "RVC_LOW_VRAM_SEG_SEC": str(args.segment_sec),
         "RVC_SEG_CACHE_DIR": str(cache_dir),
         "RVC_SEG_PREVIEW_DIR": str(preview_dir),
+        "RVC_SYNTH_BACKEND": str(sb),
+        "RVC_ONNX_MODEL": str(om),
+        "RVC_HOST_ORT_PORT": str(getattr(args, "host_ort_port", 0) or 0),
+        "RVC_HOST_ORT_TOKEN": str(getattr(args, "host_ort_token", "") or ""),
     }
+    if sb != "pytorch":
+        log(f"声码器合成后端：{sb}（ONNX 模型 {Path(args.onnx_model).name if args.onnx_model else '未指定'}；注意首次切换后端需重算未命中段）")
     log(f"开始调用官方 RVC 推理（原版低内存分段模式，每段约 {args.segment_sec} 秒，{args.threads} 线程；支持逐段试听与断点续算）")
     code = run_cmd(cmd, log_file=stage_log, extra_env=extra_env)
     if code != 0 and args.index_rate != 0 and args.index is None:
@@ -305,6 +321,10 @@ def main():
     p.add_argument("--job-dir", default="", help="Optional explicit job output directory")
     p.add_argument("--threads", type=int, default=int(os.environ.get("RVC_CPU_THREADS", "6")))
     p.add_argument("--segment-sec", type=int, default=int(os.environ.get("RVC_LOW_VRAM_SEG_SEC", "15")))
+    p.add_argument("--synth-backend", default="pytorch", choices=["pytorch", "onnx_cpu", "onnx_qnn", "onnx_nnapi"])
+    p.add_argument("--onnx-model", default="")
+    p.add_argument("--host-ort-port", type=int, default=0)
+    p.add_argument("--host-ort-token", default="")
     args = p.parse_args()
     th = max(1, min(64, args.threads))
     args.threads = th

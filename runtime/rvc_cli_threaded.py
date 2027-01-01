@@ -89,6 +89,45 @@ def main():
         _orig_vc = Pipeline.vc
         _cache_dir = os.environ.get("RVC_SEG_CACHE_DIR", "")
         _preview_dir = os.environ.get("RVC_SEG_PREVIEW_DIR", "")
+        _synth_backend = os.environ.get("RVC_SYNTH_BACKEND", "pytorch").strip() or "pytorch"
+        _onnx_model_path = os.environ.get("RVC_ONNX_MODEL", "").strip()
+        _proxy_holder = {"net": None, "runner": None}
+
+        class _OnnxNetGAdapter:
+            """Matches official net_g.infer signature consumed by infer/vc/pipeline.py."""
+            def __init__(self, runner):
+                self.runner = runner
+                import torch as _t
+                self.device = _t.device("cpu")
+
+            def infer(self, phone, phone_lengths, *args):
+                if self.runner.if_f0:
+                    pitch = args[0] if len(args) >= 1 else None
+                    nsff0 = args[1] if len(args) >= 2 else None
+                    sid = args[2] if len(args) >= 3 else 0
+                    out = self.runner.infer(phone, pitch=pitch, nsff0=nsff0, sid=sid)
+                else:
+                    sid = args[0] if len(args) >= 1 else 0
+                    out = self.runner.infer(phone, sid=sid)
+                return (out,)
+
+        def _get_onnx_proxy():
+            if _proxy_holder["net"] is None:
+                import sys as _sys
+                if "/opt/rvc/scripts" not in _sys.path:
+                    _sys.path.insert(0, "/opt/rvc/scripts")
+                from onnx_synth_common import OnnxSynthRunner
+                th_ort = max(1, int(os.environ.get("RVC_CPU_THREADS", str(n))))
+                runner = OnnxSynthRunner(
+                    _onnx_model_path, backend=_synth_backend, threads=th_ort,
+                    host_port=int(os.environ.get("RVC_HOST_ORT_PORT", "0") or 0),
+                    host_token=os.environ.get("RVC_HOST_ORT_TOKEN", ""),
+                    log=lambda m: print(m, flush=True),
+                )
+                _proxy_holder["runner"] = runner
+                _proxy_holder["net"] = _OnnxNetGAdapter(runner)
+                print(f"[加速后端] 声码器 ONNX 代理就绪（后端={_synth_backend}，tgt_sr={runner.tgt_sr}，if_f0={runner.if_f0}）", flush=True)
+            return _proxy_holder["net"]
 
         def _wrapped_vc(self, *args, **kwargs):
             n_seg = _seg_state["n"]
@@ -113,9 +152,10 @@ def main():
                     idx_k = hashlib.blake2b(str(idx_p).encode(), digest_size=6).hexdigest() if idx_p else "noidx"
                     ir_k = str(round(float(args[9]), 4)) if len(args) > 9 and args[9] is not None else "0"
                     pr_k = str(round(float(args[11]), 4)) if len(args) > 11 and args[11] is not None else "0"
+                    bk_tag = "".join(ch for ch in _synth_backend if ch.isalnum()) or "pytorch"
                     cd = Path(_cache_dir)
                     cd.mkdir(parents=True, exist_ok=True)
-                    cache_path = cd / f"{n_seg:04d}_{key}_{p_k}_{pf_k}_{idx_k}_{ir_k}_{pr_k}.npy"
+                    cache_path = cd / f"{n_seg:04d}_{bk_tag}_{key}_{p_k}_{pf_k}_{idx_k}_{ir_k}_{pr_k}.npy"
                 except Exception:
                     cache_path = None
 
@@ -130,8 +170,13 @@ def main():
 
             if r is None:
                 t0 = _time.time()
-                print(f"[分段 {max(1, n_seg)}] 开始 HuBERT 特征提取 + 声码器合成…", flush=True)
-                r = _orig_vc(self, *args, **kwargs)
+                use_args = args
+                if _synth_backend in ("onnx_cpu", "onnx_qnn", "onnx_nnapi") and _onnx_model_path:
+                    use_args = (args[0], _get_onnx_proxy()) + tuple(args[2:])
+                    print(f"[分段 {max(1, n_seg)}] 开始 HuBERT 特征提取 + ONNX 声码器合成（{_synth_backend}）…", flush=True)
+                else:
+                    print(f"[分段 {max(1, n_seg)}] 开始 HuBERT 特征提取 + 声码器合成…", flush=True)
+                r = _orig_vc(self, *use_args, **kwargs)
                 dt = _time.time() - t0
                 print(f"[分段 {max(1, n_seg)}] 本段合成完成，耗时 {dt:.1f}s", flush=True)
                 if cache_path is not None:

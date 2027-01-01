@@ -116,6 +116,33 @@ def main():
     ], env=env)
     dex_file = w / "dex/classes.dex"
 
+    # Build standalone ORT helper DEX jar loaded ONLY via DexClassLoader(librarySearchPath=engineDir).
+    # Keeping ai.onnxruntime.* OUT of main classes.dex ensures System.loadLibrary runs with the helper
+    # classloader whose native library path is the external engine directory.
+    ort_classes_jar = repo / "libs/ort-classes.jar"
+    if not ort_classes_jar.is_file():
+        ort_classes_jar.parent.mkdir(parents=True, exist_ok=True)
+        ort_aar_url = "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android-qnn/1.23.2/onnxruntime-android-qnn-1.23.2.aar"
+        ort_aar_tmp = w / "ort-qnn.aar"
+        urllib.request.urlretrieve(ort_aar_url, ort_aar_tmp)
+        with zipfile.ZipFile(ort_aar_tmp) as za:
+            ort_classes_jar.write_bytes(za.read("classes.jar"))
+    ort_srcs = [str(p) for p in sorted((repo / "android-app/ort-helper").rglob("*.java"))]
+    ort_cls_dir = w / "ort-helper-classes"
+    ort_cls_dir.mkdir(parents=True, exist_ok=True)
+    run([javac, "-encoding", "UTF-8", "-source", "8", "-target", "8", "-cp", str(android_jar) + ":" + str(ort_classes_jar), "-d", ort_cls_dir] + ort_srcs, env=env)
+    ort_helper_code_jar = w / "ort-helper-code.jar"
+    run([jar_tool, "cf", ort_helper_code_jar, "-C", ort_cls_dir, "."], env=env)
+    ort_dex_dir = w / "ort-dex"
+    ort_dex_dir.mkdir(parents=True, exist_ok=True)
+    run([
+        java_bin, "-cp", r8_jar, "com.android.tools.r8.D8",
+        "--lib", android_jar, "--min-api", "26", "--output", ort_dex_dir, ort_helper_code_jar, ort_classes_jar,
+    ], env=env)
+    ort_helper_asset = w / "ort-helper.jar"
+    with zipfile.ZipFile(ort_helper_asset, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as oh:
+        oh.write(ort_dex_dir / "classes.dex", "classes.dex")
+
     # Persistent release keystore (shared by full and all future thin updates)
     ks_dir = repo / "keystore"
     ks_dir.mkdir(parents=True, exist_ok=True)
@@ -143,7 +170,7 @@ def main():
 
     variants = [] if args.only_thin else [("full", "1", "1.0.0", "RVC_AI翻唱-v1.0.0-arm64-offline.apk")]
     # Thin update has higher versionCode=2 so PackageManager treats it as an upgrade over the 1.0.0 full APK.
-    variants.append(("thin", "13", "1.0.12", "RVC_AI翻唱-v1.0.12-thin-update-arm64.apk"))
+    variants.append(("thin", "14", "1.0.13", "RVC_AI翻唱-v1.0.13-thin-update-arm64.apk"))
 
     for kind, vc, vn, out_name in variants:
         linked = w / f"linked-{kind}.apk"
@@ -169,6 +196,7 @@ def main():
                 zi.external_attr = (0o100755 << 16)
                 z.writestr(zi, so.read_bytes())
             z.write(bundles_json, "assets/bundles.json")
+            z.write(ort_helper_asset, "assets/ort-helper.jar")
             rt_dir = repo / "runtime"
             if rt_dir.is_dir():
                 for py in sorted(rt_dir.glob("*.py")):

@@ -59,3 +59,12 @@ SOFTWARE.
 - Apache Commons Compress 1.26.2、Commons IO 2.15.1：Apache License 2.0
 - XZ for Java (org.tukaani:xz:1.9)：Public Domain
 - Android SDK build-tools / R8：Android 项目构建期使用，遵循其各自许可。
+
+## 8. ONNX Runtime Android QNN（宿主硬件加速引擎与 `libs/ort-classes.jar`）
+- 上游项目：https://github.com/microsoft/onnxruntime
+- 来源：Maven Central `com.microsoft.onnxruntime:onnxruntime-android-qnn:1.23.2`（MIT License，版权 © Microsoft Corporation）
+- 说明：精简 APK 的 `assets/ort-helper.jar` 仅包含本项目 `OrtRunner` 与该 AAR 中的 Java API 类（`ai.onnxruntime.*`）编译后的 DEX 字节码；原生库 `libonnxruntime.so` 与 `libonnxruntime4j_jni.so` 不打入精简 APK，而是单独打包为 Release 附件 `ort-qnn-engine-arm64.zip`（随附 ONNX Runtime MIT `LICENSE-MIT.txt`），由用户在 App 内一键下载或本地 zip 导入到私有目录后动态加载。`libs/ort-classes.jar` 取自该 AAR 的 `classes.jar`，仅用于编译期类型引用。
+
+## 9. 高通 QNN SDK 专有原生库（不随本仓库/APK/Releases 分发）
+- 高通 QNN SDK 中的 `libQnnHtp.so`、`libQnnHtpStub.so`、`libQnnHtpVxxSkel.so`、`libcdsprpc.so` 等属于**高通专有许可软件**，不适用 MIT 许可证，且不允许未经授权再分发。因此本项目**不提供、不打包、不上传**这些 `.so` 文件。
+- 需要 NPU 加速的用户须自行通过高通官方渠道（Qualcomm Developer Network / QPM）合法下载并遵守高通 QNN SDK 许可证，在 App「模型」页自行导入 zip。App 仅提供本地解压与运行时路径加载功能。

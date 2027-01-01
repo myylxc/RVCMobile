@@ -1,0 +1,488 @@
+package com.rvcmobile.app;
+
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
+import android.media.MediaRecorder;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+
+import org.json.JSONObject;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+public class RealtimeVoiceService extends Service {
+    public static final String ACTION_START = "com.rvcmobile.app.RT_START";
+    public static final String ACTION_STOP = "com.rvcmobile.app.RT_STOP";
+    private static final String CHANNEL_ID = "rvc_rt_voice";
+    private static final int NOTIF_ID = 1025;
+
+    public static volatile boolean running = false;
+    public static volatile String statusText = "未运行";
+    public static volatile String statsText = "";
+    public static volatile String lastRecordingPath = "";
+    public static volatile long framesProcessed = 0;
+
+    private volatile boolean stopRequested = false;
+    private Thread workerThread;
+    private Process pyProcess;
+    private AudioRecord audioRecord;
+    private AudioTrack audioTrack;
+    private Socket controlSocket;
+    private ServerSocket extStreamServer;
+    private final List<Socket> extClients = new CopyOnWriteArrayList<>();
+    private PowerManager.WakeLock wakeLock;
+    private FileOutputStream wavOut;
+    private File wavFile;
+    private long wavDataBytes = 0;
+
+    private int sampleRate = 48000;
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            statusText = "正在停止…";
+            stopAll();
+            return START_NOT_STICKY;
+        }
+        if (running) {
+            statusText = "实时变声已在运行中（如需切换参数请先停止再开始）";
+            return START_STICKY;
+        }
+        if (intent == null) return START_NOT_STICKY;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            statusText = "未授予麦克风权限，请先在实时变声页授予录音权限";
+            return START_NOT_STICKY;
+        }
+
+        running = true;
+        stopRequested = false;
+        framesProcessed = 0;
+        statsText = "初始化中…";
+        statusText = "正在启动麦克风与实时引擎…";
+        startForegroundCompat("RVC 实时变声运行中");
+        acquireWakeLock();
+
+        final Intent cfg = new Intent(intent);
+        workerThread = new Thread(() -> runPipeline(cfg), "rt-voice-worker");
+        workerThread.start();
+        return START_STICKY;
+    }
+
+    private void startForegroundCompat(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= 26 && nm != null) {
+            NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "实时变声服务", NotificationManager.IMPORTANCE_LOW);
+            nm.createNotificationChannel(ch);
+        }
+        Intent open = new Intent(this, MainActivity.class);
+        open.putExtra("openTab", 5);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, Build.VERSION.SDK_INT >= 26 ? CHANNEL_ID : null)
+                .setContentTitle("RVC 实时变声")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .build();
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        } else {
+            startForeground(NOTIF_ID, n);
+        }
+    }
+
+    private void acquireWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rvcmobile:rt_voice");
+            wakeLock.acquire();
+        } catch (Throwable ignored) {}
+    }
+
+    private void log(String s) {
+        EngineService eng = EngineService.sInstance;
+        if (eng != null) eng.log(s);
+    }
+
+    private void runPipeline(Intent cfg) {
+        String mode = cfg.getStringExtra("mode");
+        if (mode == null) mode = "dsp";
+        String pthName = cfg.getStringExtra("pthName");
+        String backend = cfg.getStringExtra("backend");
+        if (backend == null) backend = "onnx_cpu";
+        int pitchSemi = cfg.getIntExtra("pitchSemi", 0);
+        int formantSemi = cfg.getIntExtra("formantSemi", 0);
+        int blockMs = cfg.getIntExtra("blockMs", "onnx".equals(mode) ? 160 : 60);
+        int extraMs = cfg.getIntExtra("extraMs", 700);
+        boolean monitor = cfg.getBooleanExtra("monitor", false);
+        boolean saveWav = cfg.getBooleanExtra("record", true);
+        int extStreamPort = cfg.getIntExtra("extStreamPort", 0);
+
+        AudioRecord localAr = null;
+        AudioTrack localAt = null;
+        try {
+            EngineService eng = EngineService.sInstance;
+            if (eng == null) throw new Exception("引擎服务未启动，请先在「环境」页初始化并绑定引擎服务");
+            if (eng.isBusy()) throw new Exception("当前有离线推理任务正在运行，为避免 CPU 抢占请先完成或取消该任务再开启实时变声");
+            eng.syncRuntimeScripts();
+
+            int pyPort = pickFreePort();
+            int hostOrtPort = 0;
+            String hostOrtToken = "";
+            String onnxGuestPath = "";
+
+            if ("onnx".equals(mode)) {
+                if (pthName == null || pthName.isEmpty()) throw new Exception("请先选择一个音色模型");
+                statusText = "正在准备 ONNX 合成器模型（已转换则秒过）…";
+                File onnxHost = eng.ensureOnnxModelForPth(pthName);
+                if (onnxHost == null || !onnxHost.isFile()) throw new Exception("ONNX 合成器导出失败，请查看日志");
+                onnxGuestPath = "/mnt/rvc/onnx_models/" + onnxHost.getName();
+
+                if ("onnx_qnn".equals(backend) || "onnx_nnapi".equals(backend)) {
+                    OrtBridge bridge = eng.getOrtBridge();
+                    if (!bridge.isEngineInstalled()) {
+                        statusText = "正在下载宿主加速引擎（约 7.2MB）…";
+                        bridge.downloadAndInstallEngine();
+                    }
+                    bridge.startServer();
+                    hostOrtPort = bridge.getPort();
+                    hostOrtToken = bridge.getToken();
+                    if ("onnx_qnn".equals(backend) && !bridge.isQnnBackendInstalled()) {
+                        throw new Exception("QNN NPU 加速需要 libQnnHtp.so：请先在「模型」页导入高通 QNN SDK 库 zip，或在实时变声页改用「宿主 NNAPI」/「ONNX CPU」");
+                    }
+                }
+            }
+
+            // Launch proot Python streaming server.
+            List<String> g = new ArrayList<>();
+            g.add("RVC_HOST_SHARED_DIR=" + eng.sharedDir.getAbsolutePath());
+            g.add("python");
+            g.add("-u");
+            g.add("/opt/rvc/scripts/realtime_voice_server.py");
+            g.add("--port"); g.add(String.valueOf(pyPort));
+            g.add("--mode"); g.add(mode);
+            g.add("--pitch-semi"); g.add(String.valueOf(pitchSemi));
+            g.add("--formant-semi"); g.add(String.valueOf(formantSemi));
+            g.add("--backend"); g.add(backend);
+            g.add("--host-ort-port"); g.add(String.valueOf(hostOrtPort));
+            g.add("--host-ort-token"); g.add(hostOrtToken);
+            g.add("--extra-ms"); g.add(String.valueOf(extraMs));
+            g.add("--crossfade-ms"); g.add("20");
+            g.add("--threads"); g.add(String.valueOf(eng.getPrefs().getInt("threads", 8)));
+
+            ProcessBuilder pb = new ProcessBuilder(eng.buildProotArgs(g, "/opt/rvc/RVC"));
+            Map<String, String> envMap = eng.prootOuterEnv();
+            if (envMap != null) pb.environment().putAll(envMap);
+            pb.directory(eng.rootfs);
+            pb.redirectErrorStream(true);
+            pyProcess = pb.start();
+            log("[实时变声] 已启动实时 Python 引擎进程（模式=" + mode + "，后端=" + backend + "）");
+
+            final boolean[] rtListenFlag = {false};
+            final boolean[] rtFailed = {false};
+            final String[] failMsg = {""};
+            Thread logReader = new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(pyProcess.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null && !stopRequested) {
+                        if (line.startsWith("RT_STAT ")) {
+                            try { JSONObject jo = new JSONObject(line.substring(8)); statsText = "单块计算 " + jo.optString("cost_ms") + "ms · RTF " + jo.optString("rtf") + "（已处理 " + jo.optString("blocks") + " 块）"; } catch (Throwable e2) { statsText = line.substring(8); }
+                        } else if (line.startsWith("RT_LISTENING")) {
+                            rtListenFlag[0] = true;
+                        } else if (line.startsWith("RT_ERROR")) {
+                            rtFailed[0] = true;
+                            failMsg[0] = line;
+                            log(line);
+                            statusText = line;
+                        } else {
+                            log(line);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "rt-voice-log");
+            logReader.setDaemon(true);
+            logReader.start();
+
+            statusText = "等待实时引擎就绪（首次加载模型/编译 QNN 图可能需数十秒）…";
+            // Connect to Python TCP server with retries, then wait for READY line.
+            Socket sock = null;
+            long deadline = System.currentTimeMillis() + 30000;
+            while (!stopRequested && System.currentTimeMillis() < deadline) {
+                try {
+                    sock = new Socket();
+                    sock.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), pyPort), 1500);
+                    break;
+                } catch (Throwable t) {
+                    if (sock != null) try { sock.close(); } catch (Throwable ignored) {}
+                    sock = null;
+                    Thread.sleep(200);
+                }
+            }
+            if (sock == null) throw new Exception(rtFailed[0] ? failMsg[0] : "无法连接到实时引擎 TCP 端口");
+            sock.setTcpNoDelay(true);
+            sock.setSoTimeout(300000); // QNN session compile / model load on first block may take minutes on first run
+            controlSocket = sock;
+            BufferedReader readyReader = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            String readyLine = readyReader.readLine();
+            if (!"READY".equals(readyLine)) {
+                throw new Exception("实时引擎初始化未成功：" + (rtFailed[0] ? failMsg[0] : String.valueOf(readyLine)));
+            }
+
+            // Open AudioRecord at 48 kHz mono PCM16.
+            int blockSamples = (sampleRate * blockMs) / 1000;
+            blockSamples = (blockSamples / 64) * 64; // align to 64 samples
+            if (blockSamples < 640) blockSamples = 640;
+            final int bSamples = blockSamples;
+            final int bBytes = bSamples * 2;
+
+            int minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            int recBufSize = Math.max(minBuf * 2, bBytes * 4);
+            AudioRecord ar = new AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBufSize);
+            localAr = ar;
+            audioRecord = ar;
+            if (ar.getState() != AudioRecord.STATE_INITIALIZED) throw new Exception("麦克风初始化失败（AudioRecord 未就绪）");
+
+            if (monitor) {
+                int tMin = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                AudioTrack at = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                        .setAudioFormat(new AudioFormat.Builder().setSampleRate(sampleRate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                        .setBufferSizeInBytes(Math.max(tMin * 2, bBytes * 4))
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
+                localAt = at;
+                audioTrack = at;
+            }
+
+            if (saveWav) {
+                String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                File outDir = new File(eng.sharedDir, "outputs");
+                outDir.mkdirs();
+                wavFile = new File(outDir, "rtvoice_" + ts + ".wav");
+                wavOut = new FileOutputStream(wavFile);
+                writeWavHeader(wavOut, 0, sampleRate);
+                wavDataBytes = 0;
+            }
+
+            if (extStreamPort > 0) {
+                try {
+                    extStreamServer = new ServerSocket(extStreamPort, 8, InetAddress.getByName("127.0.0.1"));
+                    Thread acceptExt = new Thread(() -> {
+                        while (!stopRequested && extStreamServer != null) {
+                            try {
+                                Socket c = extStreamServer.accept();
+                                c.setTcpNoDelay(true);
+                                c.getOutputStream().write("RVC_PCM16_48000\n".getBytes(StandardCharsets.UTF_8));
+                                c.getOutputStream().flush();
+                                extClients.add(c);
+                            } catch (Throwable t) { break; }
+                        }
+                    });
+                    acceptExt.setDaemon(true);
+                    acceptExt.start();
+                } catch (Throwable t) {
+                    log("[实时变声] 外部 PCM 推流端口开启失败（不影响本地实时变声）：" + t.getMessage());
+                }
+            }
+
+            ar.startRecording();
+            if (localAt != null) localAt.play();
+
+            // Note: wrap socket input with buffered reader above only for ASCII header "READY\n";
+            // create DataInputStream over remaining raw stream — since Python writes nothing after READY\n
+            // until Java sends first block, buffered reader has not over-read audio reply bytes.
+            DataInputStream in = new DataInputStream(sock.getInputStream());
+            DataOutputStream out = new DataOutputStream(sock.getOutputStream());
+            sock.setSoTimeout(60000); // per-block timeout generous for slow CPU synthesis
+            byte[] inBuf = new byte[bBytes];
+            byte[] outBuf = new byte[bBytes];
+
+            running = true;
+            statusText = "实时变声中" + (monitor ? "（耳返开启）" : "（耳返关闭，正在录音/推流）");
+            log("[实时变声] 已开始实时采集与转换，块长 " + bSamples + " 样本（" + (bSamples * 1000 / sampleRate) + "ms），耳返=" + (monitor ? "开" : "关"));
+
+            long lastUiMs = 0;
+            while (!stopRequested) {
+                int got = 0;
+                while (got < bBytes && !stopRequested) {
+                    int r = ar.read(inBuf, got, bBytes - got);
+                    if (r < 0) throw new IOException("AudioRecord 读取异常码 " + r);
+                    got += r;
+                }
+                if (stopRequested) break;
+
+                long t0 = System.nanoTime();
+                out.writeInt(bBytes);
+                out.write(inBuf);
+                out.flush();
+
+                int retLen = in.readInt();
+                if (retLen != bBytes) throw new IOException("实时引擎返回帧长度异常：" + retLen + "，预期 " + bBytes);
+                int rg = 0;
+                while (rg < bBytes) {
+                    int r = in.read(outBuf, rg, bBytes - rg);
+                    if (r < 0) throw new IOException("实时引擎连接断开");
+                    rg += r;
+                }
+                long costMs = (System.nanoTime() - t0) / 1000000L;
+                framesProcessed += bSamples;
+
+                if (localAt != null) {
+                    int off = 0;
+                    while (off < bBytes) off += localAt.write(outBuf, off, bBytes - off);
+                }
+                if (wavOut != null) {
+                    wavOut.write(outBuf, 0, bBytes);
+                    wavDataBytes += bBytes;
+                }
+                if (!extClients.isEmpty()) {
+                    for (Socket ec : extClients) {
+                        try {
+                            ec.getOutputStream().write(outBuf, 0, bBytes);
+                            ec.getOutputStream().flush();
+                        } catch (Throwable te) {
+                            try { ec.close(); } catch (Throwable ignored) {}
+                            extClients.remove(ec);
+                        }
+                    }
+                }
+
+                long now = System.currentTimeMillis();
+                if (now - lastUiMs > 1000) {
+                    lastUiMs = now;
+                    if (eng != null) eng.notifyChanged();
+                }
+            }
+        } catch (Throwable t) {
+            if (!stopRequested) {
+                statusText = "已停止：" + String.valueOf(t.getMessage());
+                log("[实时变声] 异常停止：" + t);
+            }
+        } finally {
+            stopAll();
+        }
+    }
+
+    private static int pickFreePort() throws IOException {
+        try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            return ss.getLocalPort();
+        }
+    }
+
+    private synchronized void stopAll() {
+        stopRequested = true;
+        try { if (controlSocket != null) controlSocket.close(); } catch (Throwable ignored) {}
+        if (audioRecord != null) {
+            try { if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) audioRecord.stop(); } catch (Throwable ignored) {}
+            try { audioRecord.release(); } catch (Throwable ignored) {}
+            audioRecord = null;
+        }
+        if (audioTrack != null) {
+            try { if (audioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) audioTrack.stop(); } catch (Throwable ignored) {}
+            try { audioTrack.release(); } catch (Throwable ignored) {}
+            audioTrack = null;
+        }
+        if (pyProcess != null) {
+            try { pyProcess.destroy(); } catch (Throwable ignored) {}
+            pyProcess = null;
+        }
+        try {
+            if (extStreamServer != null) extStreamServer.close();
+        } catch (Throwable ignored) {}
+        extStreamServer = null;
+        for (Socket ec : extClients) try { ec.close(); } catch (Throwable ignored) {}
+        extClients.clear();
+
+        if (wavOut != null) {
+            try {
+                wavOut.flush();
+                wavOut.close();
+            } catch (Throwable ignored) {}
+            wavOut = null;
+        }
+        if (wavFile != null && wavFile.isFile()) {
+            try (RandomAccessFile raf = new RandomAccessFile(wavFile, "rw")) {
+                long total = raf.length();
+                long dataBytes = Math.max(0, total - 44);
+                raf.seek(4); raf.writeInt(Integer.reverseBytes((int) (36 + dataBytes)));
+                raf.seek(40); raf.writeInt(Integer.reverseBytes((int) dataBytes));
+                lastRecordingPath = wavFile.getAbsolutePath();
+                EngineService eng = EngineService.sInstance;
+                if (eng != null) eng.getPrefs().edit().putString("lastRtRecording", lastRecordingPath).apply();
+            } catch (Throwable ignored) {}
+        }
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try { wakeLock.release(); } catch (Throwable ignored) {}
+            wakeLock = null;
+        }
+        running = false;
+        if (!statusText.startsWith("已停止") && !statusText.startsWith("异常")) {
+            statusText = "已停止";
+        }
+        EngineService eng = EngineService.sInstance;
+        if (eng != null) {
+            log("[实时变声] 已停止" + (lastRecordingPath.isEmpty() ? "" : "，最近录音：" + lastRecordingPath));
+            eng.notifyChanged();
+        }
+        try { stopForeground(true); } catch (Throwable ignored) {}
+        try { stopSelf(); } catch (Throwable ignored) {}
+    }
+
+    private static void writeWavHeader(OutputStream out, long dataLen, int sr) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream(44);
+        int byteRate = sr * 2;
+        int dataSize = (int) dataLen;
+        b.write(new byte[]{'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+        b.write(new byte[]{16, 0, 0, 0, 1, 0, 1, 0});
+        b.write(new byte[]{(byte) (sr & 0xff), (byte) ((sr >> 8) & 0xff), (byte) ((sr >> 16) & 0xff), (byte) ((sr >> 24) & 0xff)});
+        b.write(new byte[]{(byte) (byteRate & 0xff), (byte) ((byteRate >> 8) & 0xff), (byte) ((byteRate >> 16) & 0xff), (byte) ((byteRate >> 24) & 0xff)});
+        b.write(new byte[]{2, 0, 16, 0});
+        b.write(new byte[]{'d', 'a', 't', 'a'});
+        b.write(new byte[]{(byte) (dataSize & 0xff), (byte) ((dataSize >> 8) & 0xff), (byte) ((dataSize >> 16) & 0xff), (byte) ((dataSize >> 24) & 0xff)});
+        out.write(b.toByteArray());
+    }
+
+    @Override public void onDestroy() {
+        stopAll();
+        super.onDestroy();
+    }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        stopAll();
+        super.onTaskRemoved(rootIntent);
+    }
+}
