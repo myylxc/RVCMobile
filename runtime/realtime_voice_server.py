@@ -171,10 +171,14 @@ class OnnxRealtimeRVC:
         sys.path.insert(0, "/opt/rvc/scripts")
         import torch
         import torch.nn.functional as F
-        import soxr
+        try:
+            import soxr
+        except Exception:
+            soxr = None
         from infer.hubert import extract_hubert_features, load_hubert_model
-        from infer.pitch import HOP, SAMPLE_RATE, PitchExtractor
+        from infer.pitch import HOP, SAMPLE_RATE, PitchExtractor, coarse_f0
         from onnx_synth_common import OnnxSynthRunner
+        self.coarse_f0_fn = coarse_f0
 
         self.torch = torch
         self.F = F
@@ -198,14 +202,14 @@ class OnnxRealtimeRVC:
         self.if_f0 = int(meta.get("if_f0", 1)) == 1
         self.tgt_sr = int(meta.get("tgt_sr", 48000))
         self.upp = self.tgt_sr // 100
+        self.runner = OnnxSynthRunner(
+            args.onnx_model, backend=args.backend, threads=max(1, args.threads),
+            host_port=getattr(args, 'host_ort_port', 0), host_token=getattr(args, 'host_ort_token', ''),
+            log=lambda m: log(m),
+        )
         log(f"[实时A] 正在加载 HuBERT 与 AstraF0（version={self.version}）…")
         self.hubert = load_hubert_model(torch.device("cpu"), is_half=False).eval()
         self.pitch_extractor = PitchExtractor(device=torch.device("cpu"))
-        self.runner = OnnxSynthRunner(
-            args.onnx_model, backend=args.backend, threads=max(1, args.threads),
-            host_port=args.host_ort_port, host_token=args.host_ort_token,
-            log=lambda m: log(m),
-        )
         if self.runner.tgt_sr != self.tgt_sr:
             self.tgt_sr = self.runner.tgt_sr
             self.upp = self.tgt_sr // 100
@@ -245,13 +249,10 @@ class OnnxRealtimeRVC:
                 if len(f0) < p_len:
                     f0 = np.pad(f0, (0, p_len - len(f0)), mode="edge") if len(f0) else np.full(p_len, 220.0, dtype=np.float32)
                 f0 = f0[:p_len]
-                pitch = np.clip(np.round(f0 / 16.0).astype(np.int64), 1, 255)
-                # Use coarse_f0 from official pitch module for quantized pitch embedding:
                 try:
-                    from infer.pitch import coarse_f0
-                    pitch = coarse_f0(f0)[:p_len]
+                    pitch = self.coarse_f0_fn(f0)[:p_len]
                 except Exception:
-                    pass
+                    pitch = np.clip(np.round(f0 / 16.0).astype(np.int64), 1, 255)
                 pitch_t = torch.from_numpy(np.ascontiguousarray(pitch[None, :])).long()
                 nsff0_t = torch.from_numpy(np.ascontiguousarray(f0[None, :].astype(np.float32)))
                 audio_out = self.runner.infer(feats, pitch=pitch_t, nsff0=nsff0_t, sid=0)
@@ -260,10 +261,19 @@ class OnnxRealtimeRVC:
         out_np = audio_out.detach().cpu().numpy().reshape(-1).astype(np.float32)
         return out_np
 
+    def _rs(self, x, sr_in, sr_out):
+        if self.soxr is not None:
+            return self.soxr.resample(x, sr_in, sr_out)
+        n_out = int(round(len(x) * sr_out / float(sr_in)))
+        if len(x) < 2 or n_out <= 1:
+            return np.zeros(max(0, n_out), dtype=np.float32)
+        pos = np.linspace(0, len(x) - 1, n_out)
+        return np.interp(pos, np.arange(len(x)), x).astype(np.float32)
+
     def process(self, x48):
         b48 = len(x48)
         b16 = int(round(b48 * 16000.0 / 48000.0))
-        b16_res = self.soxr.resample(x48.astype(np.float32), 48000, 16000)
+        b16_res = self._rs(x48.astype(np.float32), 48000, 16000)
         if len(b16_res) != b16:
             tmp = np.zeros(b16, dtype=np.float32)
             tmp[:min(b16, len(b16_res))] = b16_res[:min(b16, len(b16_res))]
@@ -284,7 +294,7 @@ class OnnxRealtimeRVC:
         s_idx = max(0, min(len(out_full), s_idx))
         e_idx = max(s_idx, min(len(out_full), e_idx))
         seg_t = out_full[s_idx:e_idx]
-        seg48 = self.soxr.resample(seg_t.astype(np.float32), self.tgt_sr, 48000)
+        seg48 = self._rs(seg_t.astype(np.float32), self.tgt_sr, 48000)
         if len(seg48) < b48:
             pad_v = float(seg48[-1]) if len(seg48) else 0.0
             seg48 = np.pad(seg48, (0, b48 - len(seg48)), mode="constant")
@@ -299,14 +309,16 @@ class OnnxRealtimeRVC:
             # prev tail is older sound fading out, current head fading in (slight overlap offset).
             seam = self.prev_out_tail[-xf:] * np.cos(t) + seg48[:xf] * np.sin(t)
             # Normalize crossfade gain to avoid dip:
-            norm = np.sqrt(np.cos(t) ** 2 + np.sin(t) ** 2)
-            seg48[:xf] = (seam / np.maximum(norm, 0.5)) * 0.75 + seg48[:xf] * 0.25
+            seg48[:xf] = seam
         self.prev_out_tail = seg48[-max(xf, 32):].copy()
         return seg48
 
 
+ACTIVE_CONN = None
+
+
 def main():
-    global STOP
+    global STOP, ACTIVE_CONN
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--mode", choices=["dsp", "onnx"], default="dsp")
@@ -320,6 +332,21 @@ def main():
     ap.add_argument("--crossfade-ms", type=int, default=20)
     ap.add_argument("--threads", type=int, default=int(os.environ.get("RVC_CPU_THREADS", "8")))
     args = ap.parse_args()
+
+    import signal as _sig
+    def _handle_sig(signum, frame):
+        global STOP
+        STOP = True
+        try:
+            if ACTIVE_CONN is not None:
+                ACTIVE_CONN.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+    try:
+        _sig.signal(_sig.SIGTERM, _handle_sig)
+        _sig.signal(_sig.SIGINT, _handle_sig)
+    except Exception:
+        pass
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -342,6 +369,7 @@ def main():
         return 2
 
     conn, _ = srv.accept()
+    ACTIVE_CONN = conn
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.sendall(b"READY\n")
     log("RT_CONNECTED 实时音频通道已连接")

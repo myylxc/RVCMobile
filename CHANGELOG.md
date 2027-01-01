@@ -1,3 +1,11 @@
+## v1.0.14 (versionCode 15) 精简覆盖更新包（修复实时变声 A 模式参数漏传与停止黑盒）
+
+- **修复方案 A（RVC 音色实时变声）启动即报 `InferenceSession ... Invoked with: SessionOptions, None, False, False`**：根因是宿主 `RealtimeVoiceService` 拼装 proot 命令时漏传 `--onnx-model`，Python 拿到默认空字符串 `""`，onnxruntime 对空路径按字节流模式处理并把模型参数置为 `None`。现已显式传入 `/mnt/rvc/onnx_models/<模型>.onnx`，并在 `OnnxSynthRunner` 入口增加空路径中文校验（同时校验顺序提前到加载重型 HuBERT 之前，失败秒报原因）。
+- **方案 A 听感与稳定性优化**：接缝交叉淡化改为标准等功率公式（去掉此前导致接缝音量凸起的多余归一化）；`soxr` 增加线性插值兜底；支持 SIGTERM 优雅关闭连接。已在云主机用真实 ONNX CPU 合成会话 + 模拟特征跑通 `OnnxRealtimeRVC.process` 多块连续推理，输出块长精确对齐且无 NaN。
+- **修复方案 B（DSP 实时变声）日志连续刷 3 次裸“已停止”且无法定位原因**：`stopAll()` 改为幂等清理（单次会话只清理并记录一次），每次停止都明确打印具体原因（用户 ACTION_STOP / 系统 onDestroy / onTaskRemoved / Python 进程意外退出 exitCode=N / Java 异常类型与消息 / 工作线程结束）；增加 Python 进程 `waitFor` 退出监控（原生层崩溃无 Python 报错时也能捕获退出码）与启动指令审计日志。
+- **并发会话隔离**：`onStartCommand` 启动新会话前清理旧资源，旧工作线程的 `finally` 受会话代数（`sessionSeq`）保护不能误杀新会话；`stopSelf(startId)` 带指定 ID 停止防止误停后续启动；`READY` 头改为单字节精确读取，绝不预读后续音频字节。
+- `syncRuntimeScripts` 每次同步清理 `/opt/rvc/scripts/__pycache__` 防止旧字节码缓存干扰。继续沿用 v1.0.0 离线分卷哈希，覆盖安装不重解包。
+
 ## v1.0.13 (versionCode 14) 精简覆盖更新包（QNN/NNAPI 加速 · ONNX 合成器转换 · 双方案实时变声）
 
 - **模型页新增 `.pth` → ONNX 合成器转换**：新增「ONNX 合成器模型转换」卡片，手机端直接导出 RVC `net_g.infer` 全分支动态长度 ONNX 图（支持 v1/v2、F0 与 nono）。无需联网 pip 安装 `onnx` 包（使用 PyTorch 内置导出 + proot 自带 onnxruntime 试跑自检 + sidecar JSON 记录输入模型大小与 SHA-256，一致则秒复用）。解决了官方 MultiHeadAttention 相对位置编码含 Python `int()`/断言导致无法动态追踪的问题；将 `SineGen` 随机算子显式化为外部输入（`sine_noise` / `rand_ini` / `noise`），输出与官方 PyTorch 推理实测最大绝对误差约 `1e-7`（纯浮点舍入级）。

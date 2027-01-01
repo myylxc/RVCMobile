@@ -374,7 +374,6 @@ class HostOrtClient:
             except Exception as e:
                 self.close()
                 last_err = e
-                self.close()
                 time.sleep(0.3)
         raise RuntimeError(f"连接宿主加速引擎失败：{last_err}")
 
@@ -384,7 +383,9 @@ class OnnxSynthRunner:
 
     def __init__(self, onnx_path, backend="onnx_cpu", threads=8, host_port=0, host_token="",
                  host_dir_prefix="/mnt/rvc", log=print):
-        self.onnx_path = str(onnx_path)
+        if onnx_path is None or not str(onnx_path).strip():
+            raise ValueError("未指定有效的 ONNX 合成器模型路径（--onnx-model 为空，请检查是否已传入已转换的 .onnx 路径）")
+        self.onnx_path = str(onnx_path).strip()
         self.backend = str(backend or "onnx_cpu")
         self.threads = max(1, int(threads or 8))
         self.host_port = int(host_port or 0)

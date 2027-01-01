@@ -1381,6 +1381,7 @@ public class EngineService extends Service {
                 new File(dir, n).setExecutable(true, false);
             } catch (Throwable ignored) {}
         }
+        deleteQuietly(new File(dir, "__pycache__"));
         // One-time migration at v1.0.10: speed/FTZ/diag hooks are now built-in; discard old speed1 overlay
         // so it cannot overwrite segment preview + resume scripts.
         if (getPrefs().getInt("scriptSyncVer", 0) < 11) {
