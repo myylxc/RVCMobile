@@ -734,8 +734,8 @@ public class MainActivity extends Activity {
         cQnn.addView(Ui.title(this, "应用内 QNN API / NNAPI 加速设置"));
         TextView qSt = Ui.text(this, engine != null ? engine.getOrtBridge().statusSummary() : "引擎连接中…", 13, Ui.TEXT);
         cQnn.addView(qSt);
-        cQnn.addView(Ui.text(this, "原理：宿主 Android 进程内直接调用官方 ONNX Runtime QNN Execution Provider API（addQnn）挂载 libQnnHtp.so 到高通 NPU（HTP），NNAPI 选项挂载系统 NNAPI。\n1）先安装「加速引擎」（含支持 QNN 的原生 ORT 库，约 7.2MB，保持精简 APK 小体积）。\n2）QNN NPU 还需要高通 QNN SDK 的专有原生库（libQnnHtp.so 及对应芯片的 Skel 库）。因高通专有许可证限制，本开源仓库不内置这些库，请从你自己的高通官方 QNN SDK 中选择打包 zip 后导入（也支持直接选完整 SDK zip，会自动筛出 Android ARM64 与 Hexagon 的 .so）。", 12, Ui.MUTED));
-        fullBtn(cQnn, "在线下载加速引擎（约 7.2MB）", Ui.ACCENT, () -> {
+        cQnn.addView(Ui.text(this, "原理：宿主 Android 进程内直接调用官方 ONNX Runtime QNN Execution Provider API（addQnn）挂载 libQnnHtp.so 到高通 NPU（HTP），NNAPI 选项挂载系统 NNAPI。\n1）先安装「加速引擎」（含支持 QNN 与 NNAPI 的两份原生 ORT 库，约 14.1MB，含 NNAPI 标准版与 QNN 版两份原生库，保持精简 APK 小体积）。\n2）QNN NPU 还需要高通 QNN SDK 的专有原生库（libQnnHtp.so 及对应芯片的 Skel 库）。因高通专有许可证限制，本开源仓库不内置这些库，请从你自己的高通官方 QNN SDK 中选择打包 zip 后导入（也支持直接选完整 SDK zip，会自动筛出 Android ARM64 与 Hexagon 的 .so）。", 12, Ui.MUTED));
+        fullBtn(cQnn, "在线下载/升级加速引擎 v2（约 14.1MB）", Ui.ACCENT, () -> {
             if (engine == null) return;
             toast("开始后台下载加速引擎…");
             new Thread(() -> {

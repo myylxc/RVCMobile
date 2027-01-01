@@ -98,7 +98,13 @@ def run_cmd(args, cwd=RVC_ROOT, log_file=None, extra_env=None):
                     else:
                         # 15s window delta
                         dc = cpu_s - prev_cpu
-                        hint = f"近15秒CPU占用≈{int(min(100, dc / 15.0 * 100))}%" if dc > 0.5 else "⚠️ 近15秒CPU几乎未增长（疑似阻塞或卡死）"
+                        sb_mode = (extra_env or {}).get("RVC_SYNTH_BACKEND", os.environ.get("RVC_SYNTH_BACKEND", ""))
+                        if dc > 0.5:
+                            hint = f"近15秒CPU占用≈{int(min(100, dc / 15.0 * 100))}%"
+                        elif sb_mode in ("onnx_qnn", "onnx_nnapi"):
+                            hint = "等待宿主桥声码器返回（推理在宿主 Java 进程执行，子进程CPU不增长属正常）"
+                        else:
+                            hint = "⚠️ 近15秒子进程CPU几乎未增长（若声码器在宿主桥运行则属正常等待）"
                     msg = f"[AI翻唱] 运行中…总用时 {secs}s | 子进程CPU累计 {int(cpu_s)}s | 内存RSS {rss_mb}MB | {hint}"
                     print(msg, flush=True)
                     try:

@@ -50,13 +50,21 @@ public class OrtRunner {
         return "ORT_OK";
     }
 
-    private static Holder createHolder(OrtEnvironment environment, String key, String path, String backend, String qnnBackendPath) {
+    private static int getThreads() {
+        try {
+            int t = Integer.parseInt(System.getProperty("rvc.ort.threads", "4"));
+            return Math.max(1, Math.min(12, t));
+        } catch (Throwable ignored) { return 4; }
+    }
+
+    private static Holder createHolder(OrtEnvironment environment, String key, String path, String backend, String qnnBackendPath, int threads) {
         Holder h = new Holder();
         h.key = key;
         OrtSession.SessionOptions so = null;
         try {
             so = new OrtSession.SessionOptions();
-            so.setIntraOpNumThreads(4);
+            so.setIntraOpNumThreads(threads);
+            try { so.setInterOpNumThreads(1); } catch (Throwable ignored) {}
             if ("qnn".equals(backend)) {
                 Map<String, String> q = new HashMap<>();
                 if (qnnBackendPath != null && qnnBackendPath.length() > 0 && new File(qnnBackendPath).exists()) {
@@ -68,7 +76,7 @@ public class OrtRunner {
             } else if ("nnapi".equals(backend)) {
                 so.addNnapi();
                 h.label = "NNAPI";
-                h.note = "已挂载 Android NNAPI Execution Provider（具体子算子由系统 NNAPI 驱动分配 NPU/DSP/GPU）";
+                h.note = "已挂载 Android NNAPI Execution Provider（NNAPI 驱动分配 NPU/DSP/GPU；不支持的子算子由 ORT 图分区留在 CPU 属正常）";
             } else {
                 so.addCPU(true);
                 h.label = "CPU";
@@ -85,12 +93,13 @@ public class OrtRunner {
             // Transparent, honestly-reported fallback to CPU.
             try {
                 OrtSession.SessionOptions soCpu = new OrtSession.SessionOptions();
-                soCpu.setIntraOpNumThreads(4);
+                soCpu.setIntraOpNumThreads(threads);
+                try { soCpu.setInterOpNumThreads(1); } catch (Throwable ignored) {}
                 soCpu.addCPU(true);
                 h.session = environment.createSession(path, soCpu);
                 try { soCpu.close(); } catch (Throwable ignored) {}
                 h.label = "CPU(回退)";
-                h.note = backend.toUpperCase() + " 会话初始化失败，已明确回退 CPU：" + t.getMessage();
+                h.note = backend.toUpperCase() + " 会话初始化失败，已明确回退宿主 CPU（" + threads + " 线程）：" + t.getMessage();
                 return h;
             } catch (Throwable t2) {
                 throw new RuntimeException(backend.toUpperCase() + " 初始化失败且 CPU 回退也失败：" + t2.getMessage(), t2);
@@ -119,12 +128,13 @@ public class OrtRunner {
     public static Object[] runSynth(String engineDir, String onnxPath, String backend, String qnnBackendPath,
                                     String[] names, int[] dtypes, long[][] dims, byte[][] raw) throws Exception {
         OrtEnvironment environment = getEnv(engineDir);
+        int threads = getThreads();
         File f = new File(onnxPath);
-        String key = onnxPath + "|" + backend + "|" + f.lastModified() + "|" + f.length() + "|" + qnnBackendPath;
+        String key = onnxPath + "|" + backend + "|" + f.lastModified() + "|" + f.length() + "|" + qnnBackendPath + "|t" + threads;
         Holder h = CACHE.get(onnxPath);
         if (h == null || !key.equals(h.key) || h.session == null) {
             if (h != null && h.session != null) try { h.session.close(); } catch (Throwable ignored) {}
-            h = createHolder(environment, key, onnxPath, backend, qnnBackendPath);
+            h = createHolder(environment, key, onnxPath, backend, qnnBackendPath, threads);
             CACHE.put(onnxPath, h);
         }
 
@@ -155,7 +165,7 @@ public class OrtRunner {
                 // QNN/NNAPI graph run failed mid-execution -> clear honest fallback to CPU.
                 try { hh.session.close(); } catch (Throwable ignored) {}
                 CACHE.remove(onnxPath);
-                Holder fallback = createHolder(environment, key, onnxPath, "cpu", "");
+                Holder fallback = createHolder(environment, key, onnxPath, "cpu", "", threads);
                 fallback.label = "CPU(运行异常回退)";
                 fallback.note = label + " 推理执行异常，已明确回退 CPU：" + runErr.getMessage();
                 CACHE.put(onnxPath, fallback);

@@ -170,7 +170,7 @@ def main():
 
     variants = [] if args.only_thin else [("full", "1", "1.0.0", "RVC_AI翻唱-v1.0.0-arm64-offline.apk")]
     # Thin update has higher versionCode=2 so PackageManager treats it as an upgrade over the 1.0.0 full APK.
-    variants.append(("thin", "15", "1.0.14", "RVC_AI翻唱-v1.0.14-thin-update-arm64.apk"))
+    variants.append(("thin", "16", "1.0.15", "RVC_AI翻唱-v1.0.15-thin-update-arm64.apk"))
 
     for kind, vc, vn, out_name in variants:
         linked = w / f"linked-{kind}.apk"

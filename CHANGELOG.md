@@ -1,3 +1,11 @@
+
+## v1.0.15（2027-01-02）—— 修复 NNAPI 未编译报错 + 宿主桥 CPU/线程与误报优化
+- 修复 `onnx_nnapi` 报 `This binary was not compiled with NNAPI support`：官方 `onnxruntime-android-qnn` 原生库未编译 NNAPI，而 `onnxruntime-android` 标准版含 NNAPI 但缺 QNN 静态库。加速引擎升级为 **v2 双原生库包**（根目录标准版供 NNAPI/CPU，子目录 `qnn/` 供 QNN），在宿主用两个独立 `DexClassLoader` 命名空间分别加载，规避同名 SONAME 冲突。已装旧版 v1 引擎在翻唱选加速后端时会**自动下载升级 v2**，也可在模型页手动一键升级。
+- 宿主 ONNX 会话线程数改为读取用户在 App 设置的「CPU 推理线程数」（原写死 4 线程），`interOp` 设为 1，缓存 key 纳入线程数；回退 CPU 日志明确显示实际线程数。
+- 修复宿主桥推理时进度心跳误报「近 15 秒 CPU 几乎未增长（疑似阻塞或卡死）」：桥后端推理发生在宿主 Java 进程，Python 子进程阻塞等待 socket，子进程 CPU 不增长属正常，心跳文案已区分说明。
+- 修复 `OrtBridge` 重写 `ort-helper.jar` 前未恢复可写导致第二次启动桥接器 Permission denied 的隐患。
+- 翻唱取消/中断时日志不再误报 `翻唱结束（异常）：read interrupted by close() on another thread`，统一提示已保留分段断点可在历史记录继续推理，并记录取消来源（按钮或 onDestroy）。
+
 ## v1.0.14 (versionCode 15) 精简覆盖更新包（修复实时变声 A 模式参数漏传与停止黑盒）
 
 - **修复方案 A（RVC 音色实时变声）启动即报 `InferenceSession ... Invoked with: SessionOptions, None, False, False`**：根因是宿主 `RealtimeVoiceService` 拼装 proot 命令时漏传 `--onnx-model`，Python 拿到默认空字符串 `""`，onnxruntime 对空路径按字节流模式处理并把模型参数置为 `None`。现已显式传入 `/mnt/rvc/onnx_models/<模型>.onnx`，并在 `OnnxSynthRunner` 入口增加空路径中文校验（同时校验顺序提前到加载重型 HuBERT 之前，失败秒报原因）。

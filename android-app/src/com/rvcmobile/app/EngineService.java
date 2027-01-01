@@ -150,10 +150,11 @@ public class EngineService extends Service {
     }
 
     @Override public void onDestroy() {
+        log("EngineService 进入 onDestroy（系统回收或服务停止，正在中断活动子进程并保留断点）");
         sInstance = null;
         if (ortBridge != null) { try { ortBridge.stopServer(); } catch (Throwable ignored) {} }
         stopWebUi();
-        cancelTask();
+        cancelTask("服务 onDestroy");
         taskExecutor.shutdownNow();
         webExecutor.shutdownNow();
         releaseWake();
@@ -694,7 +695,10 @@ public class EngineService extends Service {
         }
     }
 
-    public void cancelTask() {
+    public void cancelTask() { cancelTask("用户手动点击取消"); }
+
+    public void cancelTask(String reason) {
+        log("收到任务取消/中断请求（来源：" + reason + "）");
         installCancel = true;
         taskCancel = true;
         Process p = taskProcess;
@@ -1060,7 +1064,7 @@ public class EngineService extends Service {
                     if ("onnx_qnn".equals(synthBackend) || "onnx_nnapi".equals(synthBackend)) {
                         OrtBridge br = getOrtBridge();
                         if (!br.isEngineInstalled()) {
-                            log("宿主加速引擎尚未安装，正在自动下载（约 7.2MB）…");
+                            log("宿主加速引擎 v2 尚未安装或当前为旧版（需含 NNAPI），正在自动下载升级（约 14.1MB）…");
                             br.downloadAndInstallEngine();
                         }
                         br.startServer();
@@ -1118,7 +1122,11 @@ public class EngineService extends Service {
                 getPrefs().edit().putString("lastOutput", outFile.getAbsolutePath()).apply();
                 log("翻唱成品已生成：" + outFile.getAbsolutePath());
             } catch (Throwable t) {
-                log("翻唱结束（异常）：" + t.getMessage());
+                if (taskCancel) {
+                    log("翻唱已取消/中断（已算完的分段与断点缓存均已保留，可在「历史记录」点该任务的「继续推理」从断点接着算）");
+                } else {
+                    log("翻唱结束（异常）：" + t.getMessage() + "（已算完分段保留，可在「历史记录」点「继续推理」）");
+                }
             } finally {
                 taskProcess = null;
                 busy = false; busyLabel = "";
