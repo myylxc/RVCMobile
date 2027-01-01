@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Thread-configured launcher for official infer.cli (keeps official cli.py source untouched).
+
+Preserves official behavior while configuring PyTorch threads, BLAS/FTZ CPU settings,
+per-segment resume cache and per-segment playable WAV preview output.
+"""
+import os
+import runpy
+import sys
+import warnings
+from pathlib import Path
+
+RVC_ROOT = Path("/opt/rvc/RVC")
+
+
+def _write_preview_wav(path, arr, sr):
+    import wave
+    import numpy as np
+    data = np.asarray(arr, dtype=np.float32).reshape(-1)
+    pcm = np.clip(np.round(data * 32767.0), -32768, 32767).astype("<i2")
+    tmp = str(path) + f".{os.getpid()}.tmp"
+    with wave.open(tmp, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sr))
+        wf.writeframes(pcm.tobytes())
+    os.replace(tmp, str(path))
+
+
+def main():
+    # Running a script by path sets sys.path[0] to the script directory, unlike -m.
+    root_str = str(RVC_ROOT)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    elif sys.path[0] != root_str:
+        sys.path.remove(root_str)
+        sys.path.insert(0, root_str)
+    os.chdir(root_str)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    warnings.filterwarnings("ignore", message=r".*subnormal.*", category=UserWarning)
+    print(f"[RVC] 包装器就绪，进入官方 infer.cli（工作目录 {os.getcwd()}）", flush=True)
+
+    try:
+        n = int(os.environ.get("RVC_CPU_THREADS", "6"))
+    except ValueError:
+        n = 6
+    n = max(1, min(64, n))
+    os.environ["OPENBLAS_NUM_THREADS"] = os.environ.get("RVC_OPENBLAS_THREADS", "1")
+    for k in ("OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[k] = str(n)
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    import time as _time
+    import torch
+    torch.set_num_threads(n)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    try:
+        torch.backends.mkldnn.enabled = True
+        torch.set_flush_denormal(True)
+        print(f"[RVC优化] OpenBLAS_NUM_THREADS={os.environ['OPENBLAS_NUM_THREADS']} | flush_denormal=开 | mkldnn={torch.backends.mkldnn.enabled}", flush=True)
+    except Exception as _oe:
+        print(f"[RVC优化] 部分优化未启用：{_oe}", flush=True)
+    print(f"[RVC线程] PyTorch intra-op threads={torch.get_num_threads()} (requested {n})", flush=True)
+
+    _seg_state = {"n": 0, "start_16k": 0.0, "meta": {}}
+    try:
+        from infer.vc.pipeline import Pipeline
+        from infer.pitch import PitchExtractor
+
+        _orig_f0 = Pipeline.get_f0
+        def _wrapped_f0(self, x, f0_up_key):
+            _seg_state["n"] += 1
+            idx = _seg_state["n"]
+            secs = (len(x) / 16000.0) if hasattr(x, "__len__") else 0
+            t0 = _time.time()
+            print(f"[分段 {idx}] 开始 F0 音高提取（片段 {secs:.1f}s）…", flush=True)
+            r = _orig_f0(self, x, f0_up_key)
+            print(f"[分段 {idx}] F0 完成，耗时 {_time.time() - t0:.1f}s", flush=True)
+            return r
+        Pipeline.get_f0 = _wrapped_f0
+
+        _orig_vc = Pipeline.vc
+        _cache_dir = os.environ.get("RVC_SEG_CACHE_DIR", "")
+        _preview_dir = os.environ.get("RVC_SEG_PREVIEW_DIR", "")
+
+        def _wrapped_vc(self, *args, **kwargs):
+            n_seg = _seg_state["n"]
+            audio0 = args[3] if len(args) > 3 else kwargs.get("audio0")
+            r = None
+            cache_path = None
+            if _cache_dir:
+                try:
+                    import hashlib
+                    import numpy as np
+                    ab = audio0.tobytes() if hasattr(audio0, "tobytes") else repr(audio0).encode()
+                    key = hashlib.blake2b(ab, digest_size=12).hexdigest()
+                    def _arr_hash(t):
+                        if t is None:
+                            return "none"
+                        v = t.detach().cpu().numpy().tobytes() if hasattr(t, "detach") else str(t).encode()
+                        return hashlib.blake2b(v, digest_size=6).hexdigest()
+                    sid_k = str(args[2]) if len(args) > 2 else "0"
+                    p_k = _arr_hash(args[4] if len(args) > 4 else None)
+                    pf_k = _arr_hash(args[5] if len(args) > 5 else None)
+                    idx_p = args[7] if len(args) > 7 else ""
+                    idx_k = hashlib.blake2b(str(idx_p).encode(), digest_size=6).hexdigest() if idx_p else "noidx"
+                    ir_k = str(round(float(args[9]), 4)) if len(args) > 9 and args[9] is not None else "0"
+                    pr_k = str(round(float(args[11]), 4)) if len(args) > 11 and args[11] is not None else "0"
+                    cd = Path(_cache_dir)
+                    cd.mkdir(parents=True, exist_ok=True)
+                    cache_path = cd / f"{n_seg:04d}_{key}_{p_k}_{pf_k}_{idx_k}_{ir_k}_{pr_k}.npy"
+                except Exception:
+                    cache_path = None
+
+            if cache_path is not None and cache_path.is_file():
+                try:
+                    import numpy as np
+                    r = np.load(str(cache_path), allow_pickle=False)
+                    print(f"[分段 {n_seg}] 命中断点缓存，直接复用已完成结果（秒过）", flush=True)
+                except Exception as _ce:
+                    print(f"[分段 {n_seg}] 缓存读取异常，重新计算本段：{_ce}", flush=True)
+                    r = None
+
+            if r is None:
+                t0 = _time.time()
+                print(f"[分段 {max(1, n_seg)}] 开始 HuBERT 特征提取 + 声码器合成…", flush=True)
+                r = _orig_vc(self, *args, **kwargs)
+                dt = _time.time() - t0
+                print(f"[分段 {max(1, n_seg)}] 本段合成完成，耗时 {dt:.1f}s", flush=True)
+                if cache_path is not None:
+                    try:
+                        import numpy as np
+                        tmp_np = str(cache_path)[:-4] + f".{os.getpid()}.tmp.npy"
+                        np.save(tmp_np, r)
+                        os.replace(tmp_np, str(cache_path))
+                    except Exception as _we:
+                        print(f"[分段 {n_seg}] 断点缓存写入失败（不影响推理）：{_we}", flush=True)
+
+            # Export trimmed per-segment preview WAV immediately (segment audio minus 1s overlap pads).
+            if _preview_dir:
+                try:
+                    import numpy as np
+                    chunk_n = int(audio0.shape[0]) if hasattr(audio0, "shape") else len(audio0)
+                    flat = np.asarray(r, dtype=np.float32).reshape(-1)
+                    tgt_sr = int(round(len(flat) * (float(getattr(self, "sr", 16000)) / max(1, chunk_n))))
+                    trim = int(tgt_sr)
+                    seg_part = flat[trim:-trim] if (trim > 0 and len(flat) > 2 * trim) else flat
+                    pd = Path(_preview_dir)
+                    pd.mkdir(parents=True, exist_ok=True)
+                    wav_path = pd / f"seg_{n_seg:04d}.wav"
+                    _write_preview_wav(wav_path, seg_part, tgt_sr)
+                    # Track exact original-timeline start of this trimmed segment for accompaniment alignment.
+                    start_sec = max(0.0, float(_seg_state["start_16k"]) / 16000.0)
+                    dur_sec = len(seg_part) / float(tgt_sr)
+                    win_16k = float(getattr(self, "window", 160))
+                    _seg_state["start_16k"] = float(_seg_state["start_16k"]) + (len(seg_part) * 16000.0 / float(tgt_sr)) - win_16k
+                    _seg_state["meta"][int(n_seg)] = {
+                        "seg": int(n_seg),
+                        "start_sec": round(start_sec, 6),
+                        "dur_sec": round(dur_sec, 6),
+                        "frames": int(len(seg_part)),
+                        "sr": int(tgt_sr),
+                    }
+                    import json as _json
+                    meta_list = [_seg_state["meta"][k] for k in sorted(_seg_state["meta"].keys())]
+                    meta_tmp = pd / f"seg_meta.{os.getpid()}.tmp"
+                    meta_tmp.write_text(_json.dumps({"segments": meta_list}, ensure_ascii=False), encoding="utf-8")
+                    os.replace(str(meta_tmp), str(pd / "seg_meta.json"))
+                    print(f"[分段试听] 第 {n_seg} 段片段已生成（{dur_sec:.1f}s，原曲起点 {start_sec:.2f}s），可在分段试听列表点击播放", flush=True)
+                except Exception as _pe:
+                    print(f"[分段试听] 片段导出失败（不影响整首推理）：{_pe}", flush=True)
+            return r
+        Pipeline.vc = _wrapped_vc
+
+        _orig_run = PitchExtractor._run
+        _first_done = {"v": False}
+        def _wrapped_run(self, audio, streaming):
+            t0 = _time.time()
+            if not _first_done["v"]:
+                print("[音高模块] 首次调用：正在加载 AstraF0 模型并初始化/编译 CPU 加速内核…", flush=True)
+            r = _orig_run(self, audio, streaming)
+            if not _first_done["v"]:
+                _first_done["v"] = True
+                print(f"[音高模块] 首次 F0 推理完成，耗时 {_time.time() - t0:.1f}s", flush=True)
+            return r
+        PitchExtractor._run = _wrapped_run
+        print("[RVC] 分段/阶段进度监控、断点续算与逐段试听已就绪", flush=True)
+    except Exception as _e:
+        print(f"[RVC] 进度/试听钩子挂载跳过（不影响官方推理）：{_e}", flush=True)
+    sys.argv[0] = "infer/cli.py"
+    runpy.run_module("infer.cli", run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()

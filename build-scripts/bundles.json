@@ -1,0 +1,58 @@
+{
+  "bundles": [
+    {
+      "id": "system",
+      "file": "01-system-rootfs.tar.xz",
+      "desc": "Ubuntu 24.04 ARM64 + Conda PyTorch 环境 + ffmpeg",
+      "size": 493610184,
+      "uncompressed": 2086804178,
+      "sha256": "2e14c2ed5f3907dfb477a89e3d09316af147f190b49563fd54555b3650899f0c",
+      "check": "opt/conda/envs/rvc/bin/python3.12"
+    },
+    {
+      "id": "rvc-app",
+      "file": "02-rvc-app.tar.xz",
+      "desc": "官方 RVC WebUI 源码 + 一键翻唱脚本",
+      "size": 805264,
+      "uncompressed": 7193683,
+      "sha256": "1a696c5c48452f933970979c868f2fbaf536613f873da9f08d49c090f2851d5a",
+      "check": "opt/rvc/RVC/webui.py"
+    },
+    {
+      "id": "hubert",
+      "file": "03-model-hubert.tar.xz",
+      "desc": "官方 HuBERT-base 特征提取 + AstraF0 音高底模",
+      "size": 176589960,
+      "uncompressed": 193543840,
+      "sha256": "9bc71d5d8de2ee13901a438bd7787e146f9d4e35dac97bdc50bcb0c50e9acd7b",
+      "check": "opt/rvc/RVC/assets/hubert_base/pytorch_model.bin"
+    },
+    {
+      "id": "pretrained-v1",
+      "file": "04-model-pretrained-v1.tar.xz",
+      "desc": "官方 RVC v1 预训练底模全集（F0+非F0，32k/40k/48k）",
+      "size": 998735028,
+      "uncompressed": 1096855026,
+      "sha256": "25660bca97b42180d89313dca1d389423a3ff02675ceddb4fa1ad07ecfae3dae",
+      "check": "opt/rvc/RVC/assets/pretrained/f0G40k.pth"
+    },
+    {
+      "id": "pretrained-v2",
+      "file": "05-model-pretrained-v2.tar.xz",
+      "desc": "官方 RVC v2 预训练底模全集（F0+非F0，32k/40k/48k）",
+      "size": 1185052992,
+      "uncompressed": 1301866386,
+      "sha256": "c78df150ead1b3df2e129670d6f38791aaad154162d20461a3a3e0174aff558e",
+      "check": "opt/rvc/RVC/assets/pretrained_v2/f0G40k.pth"
+    },
+    {
+      "id": "separator",
+      "file": "06-model-separator.tar.xz",
+      "desc": "PyMSS 人声/伴奏分离模型（BS-RoFormer-368）",
+      "size": 121344088,
+      "uncompressed": 319823697,
+      "sha256": "5bfc21d7fba5d5ae4cb404b365e28b1f254781ea0a025e87a06c1146bfcf3d25",
+      "check": "opt/rvc/RVC/assets/pymss_weights/model_bs_roformer_ep_368_sdr_12.9628.ckpt"
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+## v1.0.12 (versionCode 13) 精简覆盖更新包（GitHub Release 分发适配版）
+- 新增「选择本地离线分卷（多选 .tar.xz）」：从 GitHub Releases 下载 6 个独立 `.tar.xz` 离线资源分卷后，无需合并成全量 APK，在环境页多选这 6 个文件即可直接绑定并离线解包（按官方文件名自动匹配，先校验字节大小，解包后仍逐分卷核对 SHA-256 才写入 `.done`）。
+- 与「指定本地全量APK」「直接内置全量包」并存：已内置全量包或已绑定本地分卷的优先级处理互不冲突，老用户直接覆盖升级不影响已解包环境。
+- 开源仓库配套：`build_apk.py` 去除硬编码签名密码（改由 `RVC_STORE_PASS` / `RVC_KEY_PASS` 环境变量传入）并支持 `--bundles-json` / `--bundles-dir` / `--keystore` 与自动下载缺失 Java 依赖 jar 和 R8；附带 `bundles.json` 清单、MIT LICENSE、README 与 .gitignore。
+
+## v1.0.11 (versionCode 12) 精简覆盖更新包
+- 伴奏与纯人声混音：新增「选择伴奏音频 / 清除伴奏」；勾选「纯人声模式：输入已是纯人声」后跳过 PyMSS 分离直接转换人声，若已选伴奏则在合成完成后自动把新声与伴奏混合成完整成品（未选伴奏则输出纯人声）。未勾选纯人声时也可选自定义伴奏代替分离伴奏混音。
+- 分段级伴奏对齐：wrapper 输出每段在原曲中的精确起点 `start_sec` 与帧数到 `seg_meta.json`，混音时按每段长度切取对应伴奏逐段拼接（伴奏多长跟分段走，不漂移），再与整首新声混合。伴奏不足尾部自动补静音并提示。
+- 人声/成品/伴奏单独导出：新增「导出最近纯人声」「导出最近伴奏」及历史任务中的「单独下载人声」「导出成品」「导出伴奏」按钮（系统 SAF 保存到任意目录）。
+- 历史记录：AI翻唱页新增历史列表，持久化 `job_meta.json` 与每段试听片段；未完成任务点「继续推理」复用原任务目录、原输入文件、已完成 PyMSS 分离结果与逐段 `.npy` 断点缓存；支持查看该任务分段试听、播放/导出成品；长按卡片或点删除按钮（带确认弹窗）连同 `.seg_cache` 断点缓存一并删除。
+- 顺带修复输出格式选 `wav` 时把 `ai_cover.wav` 复制到自身报 `SameFileError` 的隐藏 bug，并让旧版本遗留的 `job_*` 目录也出现在历史中（支持导出与删除）。
+
+## v1.0.10 (versionCode 11) 精简覆盖更新包
+- 新增「分段试听」：AI翻唱页底部新增分段列表，每合成完一段立即导出已裁去 1s 重叠边的纯人声 `seg_XXXX.wav`，自动生成播放按钮；进程中途被杀或切后台，已生成的片段也随时可点听，App 重启后也会恢复上次任务的分段列表。
+- 新增逐段断点续算：按输入音频内容 + 模型/音高/index/参数哈希持久缓存每段合成结果；整首未完成或被杀时重选同一音频与参数再点开始，已完成的段直接命中缓存秒过并补齐试听文件。整首成功后自动清理临时 `.npy` 缓存，仅保留 `segments/*.wav` 试听片段。
+- 内置 OpenBLAS=1（须在 import torch/numpy 前）+ flush_denormal(True) + mkldnn 提速优化、分段 F0/vc 计时钩子、`subnormal` 警告过滤（无需再打 speed1/diag 补丁），并做一次性迁移清理旧 `patch_overlay/opt/rvc/scripts` 覆盖层以防旧脚本覆盖新脚本。
+- 线程建议：16 线程实测掉速（同 20s 段掉到约 129s），推荐固定 8～12 线程（12 线程峰值内存约 2.86GB，8 线程约 2.5GB，更易活过后台内存回收）。
+
+# v1.0.9 增量更新（versionCode 10，精简覆盖 APK）
+
+- 新增界面“低内存分段时长”下拉选择：10 秒（最省内存）/ 15 秒（默认）/ 20 秒 / 30 秒（官方原值），保存在偏好 `segSec`，传给 `cover_pipeline.py --segment-sec` 并以环境变量 `RVC_LOW_VRAM_SEG_SEC` 注入官方推理子进程。
+- 同步官方 `infer/vc/pipeline.py`（打进 `assets/runtime/pipeline.py`，启动/任务前自动同步并清理旧 `.pyc`）：`low_vram=True` 分支读取 `RVC_LOW_VRAM_SEG_SEC`（默认 15，范围 5～60），`t_center=seg*sr`、`t_max=(seg+2)*sr`、`t_query=min(5,max(1,seg//5))*sr`，保留段间重叠衔接，其余官方逻辑不变。
+- 内置此前 5KB 补丁内容：`rvc_cli_threaded.py` 行缓冲 + 忽略无害 FutureWarning，`cover_pipeline.py` 子进程 `-u` + 每 15 秒心跳日志；并在升级到 v1.0.9 时一次性清理旧 `scriptSyncVer<9` 的 `patch_overlay` 避免旧脚本覆盖 `--segment-sec` 支持。
+
+# v1.0.8 增量更新（versionCode 9，精简覆盖 APK）
+
+- 修复 `rvc_cli_threaded.py` 报 `No module named 'infer'`：通过脚本路径启动时 `sys.path[0]` 是脚本目录而非 RVC 工作目录，现显式插入 `/opt/rvc/RVC` 到 `sys.path[0]` 并 `chdir` 到 RVC 根目录（行为等价于 `python -m infer.cli`）。
+- 补丁包新增支持持久覆盖 `opt/rvc/scripts/*.py`：替换后自动保存到 `files/patch_overlay/`，此后 `syncRuntimeScripts()` 在写入 APK 自带脚本之后会再应用补丁覆盖层，因此这三个自带脚本以后也可用几 KB 补丁 zip 修复。
+
+# v1.0.7 增量更新（versionCode 8，精简覆盖 APK）
+
+- 包含 v1.0.6 的 `/dev/shm` 信号量目录绑定修复（files/shm 01777 覆盖 guest `/dev/shm`）。
+- 扩展脚本补丁包能力（以后更多问题可直接用几 KB～几 MB 补丁 zip 修复，无需重装 APK）：
+  - `applyPatchZip` 路径白名单从 `opt/rvc/` 扩展至 Python `site-packages/`（`opt/conda/envs/rvc/lib/python3.12/site-packages/`），替换 `.py` 后自动清除对应旧 `.pyc`。
+  - 支持补丁写入 `opt/rvc/config/proot_extra.conf`：按行配置 `bind=宿主路径:guest路径`（校验宿主路径存在、guest 为绝对路径）或 `env=KEY=VALUE`，proot 启动时自动追加挂载与环境变量。
+- `build_patch.py` 同步支持上述新路径与说明。
+
+# v1.0.6 增量修复（versionCode 7，精简覆盖 APK）
+
+- 修复真机推理时 joblib/Numba 报 `[Errno 2] No such file or directory`、退化为单线程串行：安卓宿主通常没有可写 `/dev/shm`，而 `-b /dev` 把宿主 `/dev` 绑给了 guest，导致 POSIX `sem_open` 信号量创建失败。现单独创建 App 私有可写目录 `files/shm`（权限 01777）并在 `-b /dev` 之后绑定覆盖 guest `/dev/shm`，`proot-tmp` 同样设为 01777；guest 环境传 `TMPDIR=/tmp`、`JOBLIB_TEMP_FOLDER=/tmp`。
+- 自检 1 输出 `/dev/shm` 目录详情到日志；自检 2 新增实测 `multiprocessing.Lock()` 获取/释放并打印 `dev_shm_writable` 状态。
+- 保持官方低内存分段模式（`--low-vram`）。
+
+# v1.0.5 增量更新（versionCode 6，精简覆盖 APK）
+
+- 按用户要求恢复官方低内存分段模式（`--low-vram`），避免整段推理在手机 RAM 不足时占用过高；保留 v1.0.4 的线程滑条（1～16）与 `torch.set_num_threads`、PyMSS 分离线程优化。
+
+# v1.0.4 增量更新（versionCode 5，精简覆盖 APK）
+
+- 放开环境页 CPU 推理线程滑条上限：1～16 线程可调（原硬编码上限 4）。说明官方 AstraF0 音高模块源码内部另有 `min(..., 4)` 上限，另附可选几 KB 补丁 zip 供自愿解锁/一键还原。
+- 推理进程显式调用 `torch.set_num_threads(N)`（新增 `rvc_cli_threaded.py` 包装器，通过 runpy 原样调用官方 `infer.cli`，不改动官方源码），PyMSS 分离子进程同步 `torch.set_num_threads(N)`，并传 `OMP_THREAD_LIMIT`/`NUMEXPR_NUM_THREADS`。
+- 一键翻唱在 CPU 上不再传 `--low-vram`（原参数为省显存把音频切约 30 秒小段重复计算 F0，CPU 内存充足时整段推理更快）。
+- 精简 APK 内置最新 `runtime/*.py` 并在服务启动/翻唱前自动同步到 `rootfs/opt/rvc/scripts/`。
+
+# v1.0.3 增量修复（versionCode 4，精简覆盖 APK 约 1.5 MB）
+
+- 修复精简包选择本地全量 APK 时报“无法读取所选文件”：SAF 返回的 ParcelFileDescriptor 底层文件处于 DocumentsProvider/FUSE 挂载命名空间，安卓 SELinux/FUSE 不允许通过 `/proc/self/fd/<fd>` 路径让 ZipFile 二次打开。改为新增 `ApkBundleReader` 直接使用 `new FileInputStream(pfd.getFileDescriptor()).getChannel()` 做位置无关读取（pread）解析 EOCD 中央目录与 local header，支持 STORED/DEFLATE，完全不二次打开路径；并增加 `ZipInputStream` 顺序流兜底以兼容非可定位句柄。
+- 读取异常会输出到 App 可见日志与弹窗原因链，不再只写 logcat。
+
+# v1.0.2 增量修复（versionCode 3，精简覆盖 APK 约 1.9 MB）
+
+- 修复解包组件 1/6 在约 3.1MB 压缩流处报 `初始化失败：link failed: EACCES (Permission denied)`：Ubuntu rootfs 含硬链接 `usr/bin/perl5.38.2 -> usr/bin/perl` 与 `usr/bin/uncompress -> usr/bin/gunzip`，安卓内核/SELinux 拒绝 App 私有目录创建硬链接。改为实体文件复制（`.part` + 原子移动 + chmod），并支持链接目标后于当前条目出现时在分卷末尾补齐。
+- 每个分卷解包流结束自动做 SHA-256 校验，匹配 bundles.json 才写完成标记。
+- 精简增量包不含 tar.xz 分卷：当精简包覆盖时环境尚未初始化完成，可在“环境”页点击「指定本地全量APK（精简包解包用）」选中手机里原先下载的全量离线 APK，通过 `/proc/self/fd` + `ZipFile` 直接流式读取原文件内分卷（不重新下载、不额外复制 3GB），断点按已写完整文件大小自动跳过续解。
+- 补齐 `commons-lang3-3.14.0` 与 `commons-codec` 进 D8 dex 编译闭包（commons-compress 1.26.2 的 TarArchiveEntry 在部分文件名规范化路径引用 `SystemProperties`），避免后续条目触发 `NoClassDefFoundError`。
+- 错误日志打印完整因果链与具体出错 tar 条目名，便于排障。
+
+# 更新日志
+
+## v1.0.0（首个离线整合版）
+
+### 新增与打包
+- 基于官方 RVC `Retrieval-based-Voice-Conversion-WebUI`（提交 `18fe9fc8`）原样打包，未篡改官方推理代码。
+- 构建服务器提前准备完整运行栈并封装进单个离线 APK：
+  - Termux 官方 ARM64 `proot` + **64 位 / 32 位 loader**（`libproot_loader.so` / `libproot_loader32.so`）+ 补丁后的 `libtalloc2.so` 与 `libandroid-shmem.so`。
+  - Ubuntu 24.04.5 ARM64 最小 rootfs，含 `ffmpeg`（支持 mp3/aac/flac/soxr 等）及 `portaudio`、`libsndfile` 动态库闭包，并补全 Debian BLAS/LAPACK 相对软链接。
+  - Conda Python 3.12 环境 + PyTorch 2.4.1 CPU（ARM64 原版 wheel，无 `+cpu` x86 后缀问题）、torchaudio、torchvision、Transformers 4.49、Gradio 3.14、Numba 0.60、faiss、librosa、soundfile 等离线 wheel 全部预装；Conda 文本前缀按 `/opt/conda/envs/rvc` 重写。
+  - 官方底模：Transformers 格式 `hubert_base`、`astraf0.pt`（当前官方统一音高方案），V1/V2 `pretrained` 与 `pretrained_v2` **全部 F0 与非 F0 G/D 权重（24 个文件，SHA-256 校验）**。
+  - PyMSS 人声分离：内置默认“去伴奏” BS-RoFormer-368 权重（ckpt + yaml）与 `logs/mute`。
+- 原生 Android 界面（包名 `com.rvcmobile.app`）5 个页签：
+  - 环境：离线分卷流式解包（前台服务 + WakeLock + `.part` 原子落盘 + 同尺寸断点跳过 + 单分卷完成标记），一键自检 proot/loader/bash/ffmpeg/Python/PyTorch，禁用 seccomp 开关，CPU 线程设置，电池优化白名单跳转。
+  - AI翻唱：音频 SAF 选择、音色模型下拉选择、变调/索引/RMS/protect/人声器乐增益滑条、多格式导出（wav/mp3/flac/m4a）、跳过分离开关、自动防爆音混音、试听与 SAF 导出；分离与推理在独立子进程串行执行以释放峰值内存。
+  - 模型：导入 `.pth` / `.index` / `.ckpt` / `.yaml` / `.zip`（自动分类放入官方目录），模型大小展示与删除管理。
+  - 完整WebUI：运行官方 `webui.py` 并在内置 WebView 打开（支持文件上传、端口探测、就绪自动跳转），也可外跳系统浏览器。
+  - 终端：在 guest rootfs 内执行自定义 bash 命令调试。
+- loader 启动加固：`PROOT_LOADER` / `PROOT_LOADER_32` / `PROOT_TMP_DIR` 配置，`nativeLibraryDir` 同名路径 bind 到 guest 内，外层 Bionic 库路径与 guest glibc `LD_LIBRARY_PATH` 严格隔离。
+
+### 增量更新支持（首版即内置）
+- **双通道增量更新**，避免每次更新重复下载数 GB 模型：
+  - 内置「脚本增量补丁」导入器（`.zip` + `manifest.json` + 逐文件 SHA-256/大小校验 + `opt/rvc/` 路径白名单 + 原子替换），几 KB～几 MB 即可修复 Python/一键翻唱脚本/RVC 代码问题，无需重装 APK；附独立生成工具 `build-scripts/build_patch.py`。
+  - 构建时同步产出**同签名精简增量 APK**（versionCode 更高，含 `bundles.json` 但不含大分卷，约几 MB），可直接覆盖全量包保留已解压环境与用户模型；新增 `bundles.json` 缺失保护提示，避免精简包单独误用。
+- 排除运行时不需要的 C/C++ 头文件目录，减小 system 分卷体积与解压耗时。
+
+### 构建工具链
+- 不依赖 Gradle：纯 Python + `aapt2` + JDK17 `javac` + 新版 R8 8.5.27 `D8`（规避 build-tools 34 自带旧 R8 解析 commons-io 的 NPE）+ `zipalign` + `apksigner`（v1+v2 签名）+ `keytool` 持久自签名证书（支持后续覆盖安装）。
+- 提供完整一键复现脚本 `build_all.sh`（默认阿里云国内源，支持环境变量切换清华源）及官方模型 LFS SHA-256 校验下载器。

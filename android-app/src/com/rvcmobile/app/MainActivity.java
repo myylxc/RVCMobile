@@ -1,0 +1,870 @@
+package com.rvcmobile.app;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.media.MediaPlayer;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+public class MainActivity extends Activity {
+    private EngineService engine;
+    private boolean bound;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private FrameLayout content;
+    private TextView statusHeader, envStatusView, audioLabel, lastOutLabel, modelEmptyView;
+    private TextView logText;
+    private ScrollView logScroll;
+    private Spinner modelSpinner, formatSpinner;
+    private File[] modelFiles = new File[0];
+    private String selectedModel = "", audioUri = "", audioName = "", selectedFormat = "wav";
+    private boolean skipSeparation = false;
+    private final int[] pitch = {0}, indexPct = {30}, rmsPct = {100}, protectPct = {33}, vocalGainPct = {100}, accompGainPct = {85};
+    private int currentTab = 0;
+    private boolean autoPromptShown = false;
+    private MediaPlayer player;
+    private LinearLayout segListBox;
+    private TextView segStatusText;
+    private String segRenderedSig = "";
+    private long lastSegCheckMs = 0;
+    private TextView accompLabel;
+    private String accompInputName = "", accompDispName = "";
+    private LinearLayout histListBox;
+    private TextView histStatusText;
+    private String histRenderedSig = "";
+    private String segDirOverride = "";
+
+    private static final int REQ_AUDIO = 101, REQ_MODEL = 102, REQ_EXPORT = 103, REQ_ACCOMP = 106;
+
+    private final EngineService.Listener engineListener = new EngineService.Listener() {
+        public void onLog(String line) { scheduleLogRender(); }
+        public void onChanged() {
+            main.post(() -> {
+                refreshHeader(); refreshEnvStatus();
+                if (currentTab == 1) { refreshHistoryList(false); refreshSegmentList(false); }
+            });
+        }
+    };
+
+    private final ServiceConnection conn = new ServiceConnection() {
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            engine = ((EngineService.EngineBinder) service).service();
+            bound = true;
+            engine.addListener(engineListener);
+            logText.setText("");
+            for (String s : engine.snapshotLogs()) logText.append(s + "\n");
+            refreshHeader(); refreshEnvStatus();
+            if (!engine.areBundlesExtracted() && !autoPromptShown) {
+                autoPromptShown = true;
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("首次使用：离线初始化运行环境")
+                        .setMessage("安装包内已包含 Ubuntu rootfs、Conda 环境、PyTorch、官方 RVC 与底模。\n\n首次使用需要把压缩分卷解压到应用私有目录（无需联网，预计耗时数分钟到十几分钟）。请确保剩余存储约 10 GB，并保持屏幕常亮或后台保活。")
+                        .setPositiveButton("开始离线解包", (d, w) -> engine.startInstall(false))
+                        .setNegativeButton("稍后手动", null)
+                        .show();
+            }
+        }
+        public void onServiceDisconnected(ComponentName name) { bound = false; engine = null; }
+    };
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        skipSeparation = prefs().getBoolean("skipSep", false);
+        accompInputName = prefs().getString("accompInputName", "");
+        accompDispName = prefs().getString("accompDispName", "");
+        buildRootUi();
+        Intent si = new Intent(this, EngineService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(si); else startService(si);
+        bindService(si, conn, Context.BIND_AUTO_CREATE);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
+        }
+    }
+
+    @Override protected void onDestroy() {
+        if (player != null) { try { player.release(); } catch (Throwable ignored) {} player = null; }
+        if (bound && engine != null) { engine.removeListener(engineListener); unbindService(conn); bound = false; }
+        super.onDestroy();
+    }
+
+    private void buildRootUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Ui.BG);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 4));
+        TextView title = Ui.text(this, "RVC · AI 翻唱", 22, Ui.TEXT);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        statusHeader = Ui.text(this, "本地离线推理引擎", 12, Ui.MUTED);
+        header.addView(title); header.addView(statusHeader);
+        root.addView(header);
+
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout tabs = new LinearLayout(this);
+        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端"};
+        for (int i = 0; i < names.length; i++) {
+            final int tab = i;
+            Button b = Ui.button(this, names[i], i == 0 ? Ui.ACCENT : Color.parseColor("#25304A"));
+            b.setMinWidth(Ui.dp(this, 90));
+            b.setOnClickListener(v -> showTab(tab));
+            tabs.addView(b);
+        }
+        hsv.addView(tabs);
+        root.addView(hsv);
+
+        content = new FrameLayout(this);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(content, clp);
+
+        LinearLayout logHead = Ui.row(this);
+        logHead.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 10), 0);
+        TextView lt = Ui.text(this, "实时运行日志", 12, Ui.MUTED);
+        logHead.addView(lt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button clearLog = Ui.button(this, "清屏", Color.parseColor("#25304A"));
+        clearLog.setTextSize(11);
+        clearLog.setOnClickListener(v -> { if (engine != null) engine.clearLogs(); logText.setText(""); });
+        logHead.addView(clearLog);
+        root.addView(logHead);
+
+        logScroll = new ScrollView(this);
+        logScroll.setBackgroundColor(Color.parseColor("#0A0E17"));
+        logText = new TextView(this);
+        logText.setTextColor(Color.parseColor("#B8C8E8"));
+        logText.setTextSize(11);
+        logText.setTypeface(android.graphics.Typeface.MONOSPACE);
+        logText.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 8));
+        logScroll.addView(logText);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 165));
+        root.addView(logScroll, llp);
+        setContentView(root);
+        showTab(0);
+    }
+
+    private void showTab(int tab) {
+        currentTab = tab;
+        content.removeAllViews();
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(col);
+        content.addView(sv);
+        if (tab == 0) buildEnvPage(col);
+        else if (tab == 1) buildCoverPage(col);
+        else if (tab == 2) buildModelsPage(col);
+        else if (tab == 3) buildWebUiPage(col);
+        else buildTerminalPage(col);
+        refreshHeader(); refreshEnvStatus();
+    }
+
+    private Button addBtn(LinearLayout parent, String text, int color, Runnable r) {
+        Button b = Ui.button(this, text, color);
+        b.setOnClickListener(v -> r.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(this, 46), 1f);
+        lp.setMargins(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        b.setLayoutParams(lp);
+        LinearLayout row = parent;
+        if (row.getChildCount() == 0 || !(row.getChildAt(row.getChildCount() - 1) instanceof LinearLayout && ((LinearLayout) row.getChildAt(row.getChildCount() - 1)).getTag() instanceof String)) {
+            LinearLayout rrow = Ui.row(this);
+            rrow.setTag("btnrow");
+            rrow.addView(b);
+            row.addView(rrow);
+        } else {
+            ((LinearLayout) row.getChildAt(row.getChildCount() - 1)).addView(b);
+        }
+        return b;
+    }
+
+    private void buildEnvPage(LinearLayout col) {
+        LinearLayout c1 = Ui.card(this);
+        c1.addView(Ui.title(this, "运行环境与离线组件"));
+        envStatusView = Ui.text(this, "", 14, Ui.TEXT);
+        c1.addView(envStatusView);
+        col.addView(c1);
+
+        addBtn(col, "解包 / 继续初始化（离线）", Ui.ACCENT, () -> { if (engine != null) engine.startInstall(false); });
+        addBtn(col, "自检 proot / loader / PyTorch", Ui.GREEN, () -> { if (engine != null) engine.runSelfCheckAsync(); });
+        addBtn(col, "取消当前解包或翻唱", Color.parseColor("#A63B4F"), () -> { if (engine != null) engine.cancelTask(); });
+        addBtn(col, "强制重新解包全部分卷", Color.parseColor("#7A3345"), () -> {
+            new AlertDialog.Builder(this).setTitle("强制重新解包？")
+                    .setMessage("将重新读取全部离线分卷并覆盖 rootfs 中的运行文件，已导入的模型文件保留。确认继续？")
+                    .setPositiveButton("重新解包", (d, w) -> { if (engine != null) engine.startInstall(true); })
+                    .setNegativeButton("取消", null).show();
+        });
+
+        LinearLayout c2 = Ui.card(this);
+        c2.addView(Ui.title(this, "proot 与 loader 兼容设置"));
+        final CheckBox noSeccomp = Ui.check(this, "禁用 seccomp（PROOT_NO_SECCOMP=1，国产 ROM 兼容性更好）", prefs().getBoolean("noSeccomp", true));
+        noSeccomp.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("noSeccomp", v).apply());
+        c2.addView(noSeccomp);
+        int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
+        int curTh = prefs().getInt("threads", 0);
+        if (curTh <= 0) curTh = engine != null ? engine.defaultThreads() : Math.min(8, Math.max(4, cores));
+        attachIntSeek(c2, "CPU 推理线程数（手机逻辑核心 " + cores + " 个，大小核机型建议对比 4～8 线程）", 15, Math.min(15, curTh - 1), p -> {
+            prefs().edit().putInt("threads", p + 1).apply();
+            return (p + 1) + " 线程";
+        });
+        c2.addView(Ui.text(this, "启动器已内置：libproot.so + loader（64/32 位）+ libtalloc2 + libandroid-shmem，并绑定 native 目录到 guest 同名路径。", 12, Ui.MUTED));
+        col.addView(c2);
+
+        LinearLayout upd = Ui.card(this);
+        upd.addView(Ui.title(this, "增量更新（无需重下几 GB 全量包）"));
+        upd.addView(Ui.text(this, "方式 A（几 KB～几 MB，不重装 APK）：导入补丁 .zip，支持替换 opt/rvc/ 代码与脚本、Python site-packages 第三方库、以及 proot_extra.conf（追加 proot 挂载/环境变量），SHA-256 校验后原子替换。\n方式 B（修原生 Java 界面或 proot 固定挂载）：安装同签名精简增量 APK（约 1.5MB，不含模型分卷）覆盖即可。", 12, Ui.MUTED));
+        addBtn(upd, "导入脚本增量补丁 (.zip)", Ui.GREEN, () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            startActivityForResult(it, 104);
+        });
+        addBtn(upd, "指定本地全量APK（精简包解包用）", Ui.ACCENT, () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            startActivityForResult(it, 105);
+        });
+        upd.addView(Ui.text(this, "提示：若是在全量包解包途中就覆盖安装了精简包，精简包内不含 tar.xz 分卷，点上面按钮选中手机里原先下载的 RVC_AI翻唱 全量 .apk 文件即可直接继续解包（不重下、不复制）。", 12, Ui.MUTED));
+        addBtn(upd, "选择本地离线分卷（多选 .tar.xz）", Ui.GREEN, () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(it, 108);
+        });
+        String tarStat = engine != null ? engine.localTarXzStatus() : "";
+        upd.addView(Ui.text(this, tarStat.isEmpty() ? "从 GitHub Releases 下载 6 个 .tar.xz 分卷后，点上方按钮一次性多选这 6 个文件即可离线解包（无需全量 APK）。" : tarStat + "。解包完成后分卷原文件保留在下载目录不会被动。", 12, Ui.MUTED));
+        col.addView(upd);
+        addBtn(col, "允许后台保活（避免系统杀进程）", Color.parseColor("#2E5B88"), () -> {
+            try {
+                Intent it = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+                startActivity(it);
+            } catch (Throwable t) { toast("请在系统设置里将本应用设为无限制后台运行"); }
+        });
+    }
+
+    private LinearLayout makeSeek(LinearLayout parent, String label, int max, int initial, final java.util.function.IntFunction<String> fmt) {
+        LinearLayout wrap = new LinearLayout(this); wrap.setOrientation(LinearLayout.VERTICAL);
+        final TextView tv = Ui.text(this, label + "：" + fmt.apply(initial), 14, Ui.TEXT);
+        SeekBar sb = new SeekBar(this); sb.setMax(max); sb.setProgress(initial); sb.setContentDescription(label);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean u) { tv.setText(label + "：" + fmt.apply(p)); }
+            public void onStartTrackingTouch(SeekBar s) {} public void onStopTrackingTouch(SeekBar s) {}
+        });
+        wrap.addView(tv); wrap.addView(sb);
+        parent.addView(wrap);
+        return wrap;
+    }
+
+    private void buildCoverPage(LinearLayout col) {
+        refreshModels();
+        LinearLayout c1 = Ui.card(this);
+        c1.addView(Ui.title(this, "1. 歌曲与音色模型"));
+        Button pick = Ui.button(this, "选择歌曲音频", Ui.ACCENT);
+        pick.setOnClickListener(v -> { Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT); it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("audio/*"); startActivityForResult(it, REQ_AUDIO); });
+        c1.addView(pick);
+        audioLabel = Ui.text(this, audioUri.isEmpty() ? "尚未选择音频（mp3/wav/flac/m4a 均可）" : ("已选：" + audioName), 13, Ui.TEXT);
+        c1.addView(audioLabel);
+
+        LinearLayout mr = Ui.row(this);
+        modelSpinner = new Spinner(this);
+        List<String> names = new ArrayList<>();
+        for (File f : modelFiles) names.add(f.getName());
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, names.isEmpty() ? java.util.Collections.singletonList("（无音色模型，点右侧导入）") : names);
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        modelSpinner.setAdapter(ad);
+        mr.addView(modelSpinner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button importBtn = Ui.button(this, "导入音色", Ui.GREEN);
+        importBtn.setOnClickListener(v -> pickModelFiles());
+        mr.addView(importBtn);
+        c1.addView(mr);
+        modelSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
+                if (modelFiles.length > 0 && pos >= 0 && pos < modelFiles.length) selectedModel = modelFiles[pos].getName();
+            }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        if (modelFiles.length > 0) selectedModel = modelFiles[0].getName();
+        c1.addView(Ui.text(this, "导入后可将 .pth 放入 assets/weights、.index 放入 assets/indices（本应用自动放置）。没有对应索引时把索引混合率设为 0。", 12, Ui.MUTED));
+        col.addView(c1);
+
+        LinearLayout c2 = Ui.card(this);
+        c2.addView(Ui.title(this, "2. 官方 RVC 推理参数"));
+        attachIntSeek(c2, "变调（半音，女声/男声跨八度常用 ±12）", 24, pitch[0] + 12, p -> { pitch[0] = p - 12; return String.valueOf(p - 12); });
+        attachIntSeek(c2, "索引混合率（无索引设为 0）", 100, indexPct[0], p -> { indexPct[0] = p; return p + "%"; });
+        attachIntSeek(c2, "RMS 响度包络混合", 100, rmsPct[0], p -> { rmsPct[0] = p; return p + "%"; });
+        attachIntSeek(c2, "清辅音保护 protect", 50, protectPct[0], p -> { protectPct[0] = p; return String.format(Locale.CHINA, "%.2f", p / 100.0); });
+        final int[] segChoices = {10, 15, 20, 30};
+        final String[] segLabels = {"10 秒（最省内存）", "15 秒（默认推荐）", "20 秒", "30 秒（官方原值）"};
+        Spinner segSpinner = new Spinner(this);
+        ArrayAdapter<String> segAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, segLabels);
+        segAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        segSpinner.setAdapter(segAd);
+        segSpinner.setContentDescription("低内存分段时长");
+        int savedSeg = prefs().getInt("segSec", 15);
+        int segIdx = 1;
+        for (int i = 0; i < segChoices.length; i++) if (segChoices[i] == savedSeg) segIdx = i;
+        segSpinner.setSelection(segIdx);
+        segSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putInt("segSec", segChoices[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        c2.addView(Ui.text(this, "低内存分段时长（段越短越省运行内存，段间自动重叠衔接）", 13, Ui.MUTED));
+        c2.addView(segSpinner);
+        attachIntSeek(c2, "人声增益", 200, vocalGainPct[0], p -> { vocalGainPct[0] = p; return p + "%"; });
+        attachIntSeek(c2, "伴奏增益", 150, accompGainPct[0], p -> { accompGainPct[0] = p; return p + "%"; });
+        col.addView(c2);
+
+        LinearLayout c3 = Ui.card(this);
+        c3.addView(Ui.title(this, "3. 一键翻唱（分离 → 官方 RVC → 混音）"));
+        formatSpinner = new Spinner(this);
+        String[] fmts = {"wav", "mp3", "flac", "m4a"};
+        ArrayAdapter<String> fad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, fmts);
+        fad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        formatSpinner.setAdapter(fad);
+        c3.addView(formatSpinner);
+        formatSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { selectedFormat = fmts[pos]; }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        final CheckBox skip = Ui.check(this, "纯人声模式：输入已是纯人声（勾选后跳过分离）", skipSeparation);
+        skip.setContentDescription("勾选纯人声模式，输入为纯人声时跳过伴奏分离");
+        skip.setOnCheckedChangeListener((b, v) -> { skipSeparation = v; prefs().edit().putBoolean("skipSep", v).apply(); refreshAccompLabel(); });
+        c3.addView(skip);
+        accompLabel = Ui.text(this, "", 13, Ui.TEXT);
+        c3.addView(accompLabel);
+        addBtn(c3, "选择伴奏音频", Ui.ACCENT, () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("audio/*");
+            startActivityForResult(it, REQ_ACCOMP);
+        });
+        addBtn(c3, "清除伴奏选择", Color.parseColor("#A63B4F"), () -> {
+            accompInputName = ""; accompDispName = "";
+            prefs().edit().remove("accompInputName").remove("accompDispName").apply();
+            refreshAccompLabel();
+        });
+        c3.addView(Ui.text(this, "伴奏规则：未勾选纯人声时，选了伴奏就用你的伴奏混音，不选则用分离出的伴奏；勾选纯人声时跳过分离，若选了伴奏会在合成完后把新声与伴奏按分段长度逐段对齐混合成完整成品（不选伴奏则只输出纯人声）。", 12, Ui.MUTED));
+        refreshAccompLabel();
+        col.addView(c3);
+
+        addBtn(col, "开始生成 AI 翻唱", Ui.GREEN, () -> {
+            if (engine == null) return;
+            if (audioUri.isEmpty()) { toast("请先选择歌曲音频"); return; }
+            if (modelFiles.length == 0) { toast("请先导入一个 RVC 音色 .pth 文件"); showTab(2); return; }
+            segDirOverride = "";
+            Map<String, Object> p = new HashMap<>();
+            p.put("audioUri", audioUri); p.put("audioName", audioName); p.put("model", selectedModel);
+            p.put("pitch", pitch[0]); p.put("indexRate", indexPct[0] / 100.0f); p.put("rmsMix", rmsPct[0] / 100.0f);
+            p.put("protect", protectPct[0] / 100.0f); p.put("vocalGain", vocalGainPct[0] / 100.0f);
+            p.put("accompGain", accompGainPct[0] / 100.0f); p.put("format", selectedFormat); p.put("skipSeparation", skipSeparation);
+            p.put("segSec", prefs().getInt("segSec", 15));
+            p.put("accompInputName", accompInputName);
+            engine.startCover(p);
+        });
+        addBtn(col, "取消翻唱", Color.parseColor("#A63B4F"), () -> { if (engine != null) engine.cancelTask(); });
+        addBtn(col, "试听最近成品", Ui.ACCENT, this::playLastOutput);
+        addBtn(col, "导出最近成品", Ui.ACCENT, this::exportLastOutput);
+        addBtn(col, "导出最近纯人声", Ui.GREEN, () -> {
+            String last = prefs().getString("lastOutput", "");
+            File f = last.isEmpty() ? null : new File(last).getParentFile() != null ? new File(new File(last).getParentFile(), "converted_vocal.wav") : null;
+            if (f != null && f.isFile()) exportFile(f.getAbsolutePath(), "翻唱纯人声_" + System.currentTimeMillis() + ".wav");
+            else toast("暂无可导出的纯人声文件（整首合成完成后生成 converted_vocal.wav）");
+        });
+        addBtn(col, "导出最近伴奏", Ui.GREEN, () -> {
+            String last = prefs().getString("lastOutput", "");
+            File d = last.isEmpty() ? null : new File(last).getParentFile();
+            File f = d == null ? null : new File(d, "original_accompaniment.wav");
+            if (f != null && !f.isFile() && d != null) f = new File(d, "used_accompaniment.wav");
+            if (f != null && f.isFile()) exportFile(f.getAbsolutePath(), "伴奏_" + System.currentTimeMillis() + ".wav");
+            else toast("暂无可导出的伴奏文件");
+        });
+        lastOutLabel = Ui.text(this, "最近成品：" + (prefs().getString("lastOutput", "无")), 12, Ui.MUTED);
+        col.addView(lastOutLabel);
+
+        LinearLayout cSeg = Ui.card(this);
+        cSeg.addView(Ui.title(this, "分段试听（边算边出，点片段即播）"));
+        cSeg.addView(Ui.text(this, "每算完一段就立即生成裁剪好重叠区的纯人声片段。切出去再回来、甚至进程被系统杀掉后，已生成的片段也都能点听。进程中断时重选同一音频与参数点开始，已算完的段会走断点缓存直接续算。", 12, Ui.MUTED));
+        segStatusText = Ui.text(this, "正在检查已生成片段…", 13, Ui.TEXT);
+        cSeg.addView(segStatusText);
+        addBtn(cSeg, "刷新分段列表", Ui.ACCENT, () -> refreshSegmentList(true));
+        addBtn(cSeg, "看最新任务分段", Color.parseColor("#3B5B92"), () -> { segDirOverride = ""; refreshSegmentList(true); });
+        addBtn(cSeg, "停止片段播放", Color.parseColor("#A63B4F"), () -> { if (player != null) { try { player.stop(); } catch (Throwable ignored) {} player.release(); player = null; } });
+        segListBox = new LinearLayout(this);
+        segListBox.setOrientation(LinearLayout.VERTICAL);
+        cSeg.addView(segListBox);
+        col.addView(cSeg);
+        refreshSegmentList(true);
+
+        LinearLayout cHist = Ui.card(this);
+        cHist.addView(Ui.title(this, "历史记录（未完成可继续推理 · 长按删除）"));
+        cHist.addView(Ui.text(this, "每次任务（含未推完中断的）都会保留在这里。点「继续推理」会沿用原来的音频、参数和任务目录，已分离的人声与已算完的分段自动复用。长按卡片或点删除按钮可连同断点缓存一起清除。", 12, Ui.MUTED));
+        histStatusText = Ui.text(this, "", 13, Ui.TEXT);
+        cHist.addView(histStatusText);
+        addBtn(cHist, "刷新历史记录", Ui.ACCENT, () -> refreshHistoryList(true));
+        histListBox = new LinearLayout(this);
+        histListBox.setOrientation(LinearLayout.VERTICAL);
+        cHist.addView(histListBox);
+        col.addView(cHist);
+        refreshHistoryList(true);
+    }
+
+    private void refreshAccompLabel() {
+        if (accompLabel == null) return;
+        String base = (accompInputName == null || accompInputName.isEmpty())
+                ? "当前未选伴奏" : ("当前伴奏：" + (accompDispName.isEmpty() ? accompInputName : accompDispName));
+        if (skipSeparation) {
+            accompLabel.setText(base + (accompInputName.isEmpty() ? "（纯人声输入：跳过分离，输出纯人声）" : "（纯人声输入：跳过分离，合成后与伴奏混合）"));
+        } else {
+            accompLabel.setText(base + (accompInputName.isEmpty() ? "（整曲输入：使用自动分离出的伴奏）" : "（整曲输入：使用你选的伴奏代替分离伴奏混音）"));
+        }
+    }
+
+    private void playFile(String path, String label) {
+        if (path == null || path.isEmpty() || !new File(path).isFile()) { toast("文件不存在：" + label); return; }
+        try {
+            if (player != null) { try { player.stop(); } catch (Throwable ignored) {} player.release(); }
+            player = new MediaPlayer();
+            player.setDataSource(path);
+            player.setOnPreparedListener(MediaPlayer::start);
+            player.prepareAsync();
+            toast("正在播放：" + label);
+        } catch (Throwable t) { toast("播放失败：" + t.getMessage()); }
+    }
+
+    private Button fullBtn(LinearLayout parent, String label, int color, Runnable r) {
+        Button b = Ui.button(this, label, color);
+        b.setOnClickListener(v -> r.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44));
+        lp.setMargins(0, Ui.dp(this, 3), 0, Ui.dp(this, 3));
+        b.setLayoutParams(lp);
+        parent.addView(b);
+        return b;
+    }
+
+    private void refreshHistoryList(boolean force) {
+        if (histListBox == null || engine == null) return;
+        List<org.json.JSONObject> jobs = engine.listCoverHistory();
+        StringBuilder sb = new StringBuilder();
+        for (org.json.JSONObject o : jobs) {
+            sb.append(o.optString("jobId")).append(':').append(o.optInt("segCount", 0))
+              .append(':').append(o.optBoolean("finished", false)).append(';');
+        }
+        String sig = sb.toString();
+        if (!force && sig.equals(histRenderedSig)) return;
+        histRenderedSig = sig;
+        histListBox.removeAllViews();
+        int unfinished = 0;
+        for (org.json.JSONObject o : jobs) if (!o.optBoolean("finished", false)) unfinished++;
+        histStatusText.setText(jobs.isEmpty() ? "暂无历史任务。开始翻唱后会自动记录。" : ("共 " + jobs.size() + " 条记录，其中 " + unfinished + " 条未完成可继续推理："));
+        for (org.json.JSONObject o : jobs) {
+            String jobId = o.optString("jobId");
+            String song = o.optString("audioName", jobId);
+            boolean fin = o.optBoolean("finished", false);
+            int segCount = o.optInt("segCount", 0);
+            LinearLayout item = Ui.card(this);
+            item.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+            String when = new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new java.util.Date(o.optLong("startTime", System.currentTimeMillis())));
+            TextView tvTitle = Ui.text(this, song + "  ·  " + when, 15, Ui.TEXT);
+            tvTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            item.addView(tvTitle);
+            TextView tvSt = Ui.text(this, fin ? ("✅ 已完成，已生成完整成品") : ("⏳ 未完成 · 已生成 " + segCount + " 个分段片段" + (o.optBoolean("hasMeta", true) ? "" : "（旧版任务，续推需重选同音频参数）")), 13, fin ? Ui.GREEN : Color.parseColor("#E8B85C"));
+            item.addView(tvSt);
+            item.addView(Ui.text(this, "音色 " + o.optString("model", "") + " | 变调 " + o.optInt("pitch", 0) + " | " + o.optInt("segSec", 15) + "s分段 | " + (o.optBoolean("skipSeparation", false) ? "纯人声模式" : "分离模式"), 12, Ui.MUTED));
+
+            if (fin) {
+                fullBtn(item, "▶ 播放成品", Ui.ACCENT, () -> playFile(o.optString("outPath"), "翻唱成品"));
+                fullBtn(item, "导出成品到手机目录", Ui.ACCENT, () -> exportFile(o.optString("outPath"), "AI翻唱成品_" + jobId + "." + extOf(o.optString("outPath"), "wav")));
+            } else {
+                fullBtn(item, "继续推理（从断点自动接上）", Ui.GREEN, () -> {
+                    segDirOverride = "";
+                    if (engine != null) engine.resumeCoverJob(jobId);
+                });
+            }
+            if (segCount > 0) {
+                fullBtn(item, "在上方「分段试听」列表查看本任务片段", Ui.ACCENT, () -> {
+                    segDirOverride = o.optString("segDir");
+                    refreshSegmentList(true);
+                    toast("已切换分段列表到该任务，往上滑到「分段试听」卡片即可点听");
+                });
+            }
+            String vp = o.optString("vocalPath");
+            if (!vp.isEmpty()) fullBtn(item, "单独下载人声（导出纯人声 WAV）", Ui.GREEN, () -> exportFile(vp, "纯人声_" + jobId + ".wav"));
+            String ap = o.optString("accompPath");
+            if (!ap.isEmpty()) fullBtn(item, "导出该任务伴奏", Ui.ACCENT, () -> exportFile(ap, "伴奏_" + jobId + ".wav"));
+            fullBtn(item, "删除此历史（含缓存）", Color.parseColor("#7A3345"), () -> confirmDeleteJob(jobId, song));
+
+            item.setOnLongClickListener(v -> { confirmDeleteJob(jobId, song); return true; });
+            item.setContentDescription(song + "，" + (fin ? "已完成" : "未完成") + "，长按可删除该历史");
+            histListBox.addView(item);
+        }
+    }
+
+    private static String extOf(String path, String def) {
+        int i = path != null ? path.lastIndexOf('.') : -1;
+        return i >= 0 && i < path.length() - 1 ? path.substring(i + 1) : def;
+    }
+
+    private void confirmDeleteJob(String jobId, String song) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除这条历史记录？")
+                .setMessage("将删除「" + song + "」对应任务目录内的成品、试听片段和未用完的分段断点缓存，不可恢复。\n\n确定删除吗？")
+                .setPositiveButton("删除", (d, w) -> {
+                    if (engine == null) return;
+                    new Thread(() -> {
+                        boolean ok = engine.deleteCoverJob(jobId);
+                        main.post(() -> {
+                            toast(ok ? "已删除该历史与缓存" : "删除未完成，请稍后重试");
+                            refreshHistoryList(true);
+                            refreshSegmentList(true);
+                        });
+                    }).start();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void refreshSegmentList(boolean force) {
+        if (segListBox == null) return;
+        String dirPath = (segDirOverride != null && !segDirOverride.isEmpty())
+                ? segDirOverride
+                : ((engine != null && engine.currentSegmentsDir != null && !engine.currentSegmentsDir.isEmpty())
+                ? engine.currentSegmentsDir : prefs().getString("lastSegmentsDir", ""));
+        File dir = dirPath.isEmpty() ? null : new File(dirPath);
+        File[] files = (dir != null && dir.isDirectory()) ? dir.listFiles((d, name) -> name.startsWith("seg_") && name.endsWith(".wav")) : null;
+        int count = files != null ? files.length : 0;
+        long lastLen = (files != null && count > 0) ? files[count - 1].length() : 0;
+        String sig = dirPath + "|" + count + "|" + lastLen;
+        if (!force && sig.equals(segRenderedSig)) return;
+        segRenderedSig = sig;
+        segListBox.removeAllViews();
+        if (count == 0) {
+            segStatusText.setText("暂无已生成分段片段。开始推理后，每完成一段这里会自动出现播放按钮。");
+            return;
+        }
+        java.util.Arrays.sort(files, (a, b) -> a.getName().compareTo(b.getName()));
+        for (File f : files) {
+            String nm = f.getName();
+            int n = 0;
+            try { n = Integer.parseInt(nm.substring(4, 8)); } catch (Throwable ignored) { n = files.length; }
+            segListBox.addView(makeSegButton(n, f.getAbsolutePath()));
+        }
+        segStatusText.setText("已生成 " + count + " 个可试听片段" + ((segDirOverride != null && !segDirOverride.isEmpty()) ? "（正在查看历史任务分段）" : "（更新中会自动追加）") + "：");
+    }
+
+    private android.widget.Button makeSegButton(int index, String path) {
+        android.widget.Button b = Ui.button(this, "▶ 第 " + index + " 段片段（点击播放）", Ui.ACCENT);
+        b.setContentDescription("播放第" + index + "段翻唱片段");
+        b.setOnClickListener(v -> playSegmentFile(path, index));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44));
+        lp.setMargins(0, Ui.dp(this, 3), 0, Ui.dp(this, 3));
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void playSegmentFile(String path, int index) {
+        try {
+            if (player != null) { try { player.stop(); } catch (Throwable ignored) {} player.release(); }
+            player = new MediaPlayer();
+            player.setDataSource(path);
+            player.setOnPreparedListener(MediaPlayer::start);
+            player.prepareAsync();
+            toast("正在播放第 " + index + " 段片段");
+        } catch (Throwable t) { toast("片段播放失败：" + t.getMessage()); }
+    }
+
+    private void attachIntSeek(LinearLayout parent, String label, int max, int initial, final java.util.function.IntFunction<String> onChange) {
+        LinearLayout wrap = new LinearLayout(this); wrap.setOrientation(LinearLayout.VERTICAL);
+        final TextView tv = Ui.text(this, label + "：" + onChange.apply(initial), 14, Ui.TEXT);
+        SeekBar sb = new SeekBar(this); sb.setMax(max); sb.setProgress(initial);
+        sb.setContentDescription(label);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean u) { tv.setText(label + "：" + onChange.apply(p)); }
+            public void onStartTrackingTouch(SeekBar s) {} public void onStopTrackingTouch(SeekBar s) {}
+        });
+        wrap.addView(tv); wrap.addView(sb); parent.addView(wrap);
+    }
+
+    private void buildModelsPage(LinearLayout col) {
+        LinearLayout c = Ui.card(this);
+        c.addView(Ui.title(this, "RVC 音色与索引管理"));
+        c.addView(Ui.text(this, "支持导入：\n• .pth → assets/weights/（官方音色模型）\n• .index → assets/indices/\n• .ckpt / .yaml → assets/pymss_weights/（PyMSS 分离权重）\n• .zip（自动识别包内上述文件）\n\n官方底模、HuBERT、AstraF0 与默认去伴奏模型已在初始化时离线装入对应官方目录。", 13, Ui.MUTED));
+        addBtn(c, "导入 .pth / .index / 分离权重 / ZIP", Ui.ACCENT, this::pickModelFiles);
+        col.addView(c);
+
+        LinearLayout listCard = Ui.card(this);
+        listCard.addView(Ui.title(this, "assets/weights（音色 .pth）"));
+        if (engine != null) {
+            File[] weights = engine.listVoiceModels();
+            if (weights.length == 0) listCard.addView(Ui.text(this, "暂无音色模型。官方底模用于训练初始化，不是某个歌手的音色；请导入你自己的 RVC .pth 音色。", 13, Ui.TEXT));
+            for (File f : weights) {
+                LinearLayout r = Ui.row(this);
+                TextView t = Ui.text(this, f.getName() + "\n" + String.format(Locale.CHINA, "%.1f MB", f.length() / 1048576.0), 13, Ui.TEXT);
+                r.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                Button del = Ui.button(this, "删除", Color.parseColor("#7A3345"));
+                del.setTextSize(12);
+                del.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("删除 " + f.getName() + "？").setPositiveButton("删除", (d, w) -> { f.delete(); showTab(2); }).setNegativeButton("取消", null).show());
+                r.addView(del);
+                listCard.addView(r);
+            }
+            File[] idx = engine.listIndices();
+            listCard.addView(Ui.title(this, "assets/indices（" + idx.length + " 个）"));
+            for (File f : idx) listCard.addView(Ui.text(this, f.getName() + "（" + (f.length() / 1048576) + " MB）", 13, Ui.TEXT));
+        }
+        col.addView(listCard);
+    }
+
+    private void buildWebUiPage(LinearLayout col) {
+        LinearLayout c = Ui.card(this);
+        c.addView(Ui.title(this, "官方 RVC WebUI（完整推理功能）"));
+        c.addView(Ui.text(this, "直接运行随包官方 webui.py，不修改推理代码。包含：模型选择与说话人、变调、索引混合、响度混合、清辅音保护、批量推理、PyMSS 人声/伴奏/去混响/主旋律分离、模型融合与信息查看等。", 13, Ui.MUTED));
+        c.addView(Ui.text(this, "已内置默认“去伴奏”分离模型；在分离页下拉框手动选择“去伴奏”即可离线使用。其他四个分离大权重可在“模型”页导入对应 ckpt+yaml。", 12, Ui.GREEN));
+        if (engine != null && engine.webUiRunning) c.addView(Ui.text(this, "运行地址：" + engine.webUiUrl, 14, Ui.GREEN));
+        col.addView(c);
+        addBtn(col, "启动官方 WebUI 并自动打开", Ui.ACCENT, () -> { if (engine != null) engine.startWebUi(true); });
+        addBtn(col, "打开已运行的 WebUI", Ui.GREEN, () -> {
+            if (engine != null && engine.webUiRunning && !engine.webUiUrl.isEmpty()) openWebUiUrl(engine.webUiUrl);
+            else toast("WebUI 尚未启动或仍在加载");
+        });
+        addBtn(col, "停止官方 WebUI", Color.parseColor("#A63B4F"), () -> { if (engine != null) engine.stopWebUi(); });
+        addBtn(col, "用系统浏览器打开", Color.parseColor("#2E5B88"), () -> {
+            if (engine != null && !engine.webUiUrl.isEmpty()) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(engine.webUiUrl)));
+            else toast("WebUI 尚未启动");
+        });
+    }
+
+    private void openWebUiUrl(String url) {
+        Intent it = new Intent(this, WebUiActivity.class);
+        it.putExtra("url", url);
+        startActivity(it);
+    }
+
+    private void buildTerminalPage(LinearLayout col) {
+        LinearLayout c = Ui.card(this);
+        c.addView(Ui.title(this, "proot 终端调试（guest 内执行）"));
+        c.addView(Ui.text(this, "命令在官方 rootfs 内以 root（proot -0）身份执行，工作目录 /opt/rvc/RVC。例如：\npython -c \"import torch;print(torch.__version__)\"\nls -lh assets/weights", 12, Ui.MUTED));
+        final EditText cmd = Ui.edit(this, "输入 bash 命令，如 ls -la assets/");
+        c.addView(cmd);
+        col.addView(c);
+        addBtn(col, "执行命令并输出到日志", Ui.ACCENT, () -> {
+            if (engine == null || cmd.getText().toString().trim().isEmpty()) return;
+            final String s = cmd.getText().toString();
+            new Thread(() -> {
+                try {
+                    engine.log("> " + s);
+                    List<String> g = new ArrayList<>(); g.add("/usr/bin/bash"); g.add("-c"); g.add(s);
+                    int rc = engine.runProotGuest(g, 120000, true);
+                    engine.log("命令退出码：" + rc);
+                } catch (Throwable t) { engine.log("终端执行失败：" + t.getMessage()); }
+            }).start();
+        });
+    }
+
+    private void refreshModels() {
+        if (engine != null) modelFiles = engine.listVoiceModels();
+    }
+
+    private void pickModelFiles() {
+        Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        it.addCategory(Intent.CATEGORY_OPENABLE);
+        it.setType("*/*");
+        it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(it, REQ_MODEL);
+    }
+
+    private void playLastOutput() {
+        String path = prefs().getString("lastOutput", "");
+        if (path.isEmpty() || !new File(path).isFile()) { toast("尚无已生成的翻唱成品"); return; }
+        try {
+            if (player != null) player.release();
+            player = new MediaPlayer();
+            player.setDataSource(path);
+            player.setOnPreparedListener(MediaPlayer::start);
+            player.prepareAsync();
+        } catch (Throwable t) { toast("播放失败：" + t.getMessage()); }
+    }
+
+    private void exportLastOutput() {
+        String path = prefs().getString("lastOutput", "");
+        if (path.isEmpty() || !new File(path).isFile()) { toast("尚无已生成的翻唱成品"); return; }
+        exportFile(path, "AI翻唱_" + System.currentTimeMillis() + "." + extOf(path, "wav"));
+    }
+
+    private void exportFile(String path, String suggestedName) {
+        if (path == null || path.isEmpty() || !new File(path).isFile()) { toast("文件不存在或尚未生成"); return; }
+        prefs().edit().putString("pendingExportSrc", path).putString("pendingExportName", suggestedName).apply();
+        Intent it = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        it.addCategory(Intent.CATEGORY_OPENABLE);
+        String ext = extOf(path, "wav");
+        it.setType("mp3".equals(ext) ? "audio/mpeg" : ("wav".equals(ext) ? "audio/wav" : "audio/*"));
+        it.putExtra(Intent.EXTRA_TITLE, suggestedName);
+        startActivityForResult(it, REQ_EXPORT);
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == REQ_AUDIO) {
+            Uri u = data.getData();
+            if (u != null) {
+                try { getContentResolver().takePersistableUriPermission(u, data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Throwable ignored) {}
+                audioUri = u.toString();
+                audioName = engine != null ? engine.queryDisplayName(u) : "audio";
+                if (audioLabel != null) audioLabel.setText("已选：" + audioName);
+            }
+        } else if (requestCode == REQ_ACCOMP) {
+            Uri u = data.getData();
+            if (u != null && engine != null) {
+                final String disp = engine.queryDisplayName(u);
+                toast("正在保存伴奏到本地…");
+                new Thread(() -> {
+                    try {
+                        String stored = engine.copyUriToSharedInputs(u, "accomp");
+                        accompInputName = stored; accompDispName = disp;
+                        prefs().edit().putString("accompInputName", stored).putString("accompDispName", disp).apply();
+                        main.post(() -> { refreshAccompLabel(); toast("伴奏已就绪：" + disp); });
+                    } catch (Throwable t) {
+                        main.post(() -> toast("伴奏读取失败：" + t.getMessage()));
+                    }
+                }).start();
+            }
+        } else if (requestCode == 104) {
+            Uri u = data.getData();
+            if (u != null && engine != null) {
+                new Thread(() -> {
+                    try {
+                        String res = engine.applyPatchZip(u);
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("增量补丁完成").setMessage(res).setPositiveButton("好的", null).show());
+                    } catch (Throwable t) {
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("补丁失败").setMessage(String.valueOf(t.getMessage())).setPositiveButton("关闭", null).show());
+                    }
+                }).start();
+            }
+        } else if (requestCode == 105) {
+            Uri u = data.getData();
+            if (u != null && engine != null) {
+                new Thread(() -> {
+                    try {
+                        String res = engine.setLocalFullApk(u);
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("本地全量包已就绪").setMessage(res + "\n现在请返回点击「解包 / 继续初始化（离线）」。").setPositiveButton("好的", null).show());
+                    } catch (Throwable t) {
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("读取失败").setMessage(String.valueOf(t.getMessage())).setPositiveButton("关闭", null).show());
+                    }
+                }).start();
+            }
+        } else if (requestCode == 108) {
+            final List<Uri> tUris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) tUris.add(data.getClipData().getItemAt(i).getUri());
+            } else if (data.getData() != null) tUris.add(data.getData());
+            if (!tUris.isEmpty() && engine != null) {
+                new Thread(() -> {
+                    try {
+                        String res = engine.setLocalTarXzBundles(tUris);
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("离线分卷绑定结果").setMessage(res).setPositiveButton("好的", null).show());
+                    } catch (Throwable t) {
+                        main.post(() -> new AlertDialog.Builder(this).setTitle("分卷绑定失败").setMessage(String.valueOf(t.getMessage())).setPositiveButton("关闭", null).show());
+                    }
+                }).start();
+            }
+        } else if (requestCode == REQ_MODEL && engine != null) {
+            final List<Uri> uris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+            } else if (data.getData() != null) uris.add(data.getData());
+            toast("开始导入 " + uris.size() + " 个文件…");
+            new Thread(() -> {
+                for (Uri u : uris) {
+                    try {
+                        try { getContentResolver().takePersistableUriPermission(u, data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Throwable ignored) {}
+                        engine.importUri(u, engine.queryDisplayName(u));
+                    } catch (Throwable t) { engine.log("导入失败：" + t.getMessage()); }
+                }
+                main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); });
+            }).start();
+        } else if (requestCode == REQ_EXPORT) {
+            Uri dst = data.getData();
+            String src = prefs().getString("pendingExportSrc", prefs().getString("lastOutput", ""));
+            if (dst != null && !src.isEmpty()) {
+                new Thread(() -> {
+                    try (InputStream in = new FileInputStream(src); OutputStream out = getContentResolver().openOutputStream(dst)) {
+                        byte[] b = new byte[65536]; int n;
+                        while ((n = in.read(b)) > 0) out.write(b, 0, n);
+                        main.post(() -> toast("已导出到所选位置"));
+                    } catch (Throwable t) { main.post(() -> toast("导出失败：" + t.getMessage())); }
+                }).start();
+            }
+        }
+    }
+
+    private void refreshHeader() {
+        if (engine == null) { statusHeader.setText("引擎服务连接中…"); return; }
+        String s = engine.areBundlesExtracted() ? "环境已就绪" : "待离线初始化";
+        statusHeader.setText(s + "  |  " + (engine.webUiRunning ? "WebUI 运行中" : "本地 proot + Conda + PyTorch") + (engine.isBusy() ? "  |  " + engine.getBusyLabel() : ""));
+    }
+
+    private void refreshEnvStatus() {
+        if (envStatusView != null && engine != null) envStatusView.setText(engine.statusSummary());
+    }
+
+    private int renderedLines = 0;
+    private boolean renderPosted = false;
+    private void scheduleLogRender() {
+        if (renderPosted) return;
+        renderPosted = true;
+        main.postDelayed(() -> {
+            renderPosted = false;
+            List<String> all = engine != null ? engine.snapshotLogs() : null;
+            if (all == null) return;
+            if (logText.getText().length() == 0 || renderedLines > all.size()) { logText.setText(""); renderedLines = 0; }
+            for (int i = renderedLines; i < all.size(); i++) logText.append(all.get(i) + "\n");
+            renderedLines = all.size();
+            logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+            long now = System.currentTimeMillis();
+            if (currentTab == 1 && segListBox != null && now - lastSegCheckMs > 3000) {
+                lastSegCheckMs = now;
+                refreshSegmentList(false);
+                refreshHistoryList(false);
+            }
+        }, 350);
+    }
+
+    private android.content.SharedPreferences prefs() { return getSharedPreferences("rvc_prefs", MODE_PRIVATE); }
+    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+}

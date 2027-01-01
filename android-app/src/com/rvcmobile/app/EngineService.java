@@ -1,0 +1,1480 @@
+package com.rvcmobile.app;
+
+import android.app.ActivityManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Binder;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.os.StatFs;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.util.Log;
+
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.tukaani.xz.XZInputStream;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+public class EngineService extends Service {
+    public static final String TAG = "RVCEngine";
+    private static final String CHANNEL = "rvc_engine";
+    private static final int NOTIF_ID = 1024;
+
+    public interface Listener {
+        void onLog(String line);
+        void onChanged();
+    }
+
+    public class EngineBinder extends Binder {
+        public EngineService service() { return EngineService.this; }
+    }
+
+    private final IBinder binder = new EngineBinder();
+    private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<String> logLines = new CopyOnWriteArrayList<>();
+    private final ExecutorService taskExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService webExecutor = Executors.newSingleThreadExecutor();
+    private final Object taskLock = new Object();
+
+    public File rootfs, rvcDir, sharedDir, prootTmpDir, nativeLibDir, stateDir, shmDir;
+    private volatile Process webProcess, taskProcess;
+    private volatile boolean installCancel, taskCancel, webStopping;
+    private volatile boolean busy;
+    private volatile String busyLabel = "";
+    public volatile boolean webUiRunning = false;
+    public volatile String webUiUrl = "";
+    public volatile String currentSegmentsDir = "";
+    private volatile boolean autoOpenWebUi = false;
+    private PowerManager.WakeLock wakeLock;
+
+    public void addListener(Listener l) { listeners.addIfAbsent(l); }
+    public void removeListener(Listener l) { listeners.remove(l); }
+    public List<String> snapshotLogs() { return new ArrayList<>(logLines); }
+
+    public void clearLogs() {
+        logLines.clear();
+        notifyChanged();
+    }
+
+    public void log(String s) {
+        Log.i(TAG, s);
+        String line = s;
+        logLines.add(line);
+        while (logLines.size() > 700) logLines.remove(0);
+        for (Listener l : listeners) {
+            try { l.onLog(line); } catch (Throwable ignored) {}
+        }
+    }
+
+    public void notifyChanged() {
+        for (Listener l : listeners) {
+            try { l.onChanged(); } catch (Throwable ignored) {}
+        }
+        updateNotification(busy ? busyLabel : (webUiRunning ? "官方 WebUI 正在运行" : "本地引擎后台就绪"));
+    }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        rootfs = new File(getFilesDir(), "rvc-rootfs");
+        rvcDir = new File(rootfs, "opt/rvc/RVC");
+        sharedDir = new File(getFilesDir(), "shared");
+        prootTmpDir = new File(getFilesDir(), "proot-tmp");
+        shmDir = new File(getFilesDir(), "shm");
+        stateDir = new File(getFilesDir(), "state");
+        nativeLibDir = new File(getApplicationInfo().nativeLibraryDir);
+        rootfs.mkdirs(); sharedDir.mkdirs(); prootTmpDir.mkdirs(); stateDir.mkdirs(); shmDir.mkdirs();
+        new File(sharedDir, "inputs").mkdirs();
+        new File(sharedDir, "outputs").mkdirs();
+        new File(rvcDir, "assets/weights").mkdirs();
+        new File(rvcDir, "assets/indices").mkdirs();
+        syncRuntimeScripts();
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "RVC 本地引擎", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+        goForeground("RVC 本地引擎服务已启动");
+    }
+
+    @Override public IBinder onBind(Intent intent) { return binder; }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        goForeground("RVC 本地引擎服务运行中");
+        return START_NOT_STICKY;
+    }
+
+    @Override public void onDestroy() {
+        stopWebUi();
+        cancelTask();
+        taskExecutor.shutdownNow();
+        webExecutor.shutdownNow();
+        releaseWake();
+        super.onDestroy();
+    }
+
+    private void goForeground(String text) {
+        Intent open = new Intent(this, MainActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = buildNotif(text, -1, pi);
+        startForeground(NOTIF_ID, n);
+    }
+
+    private Notification buildNotif(String text, int progress, PendingIntent pi) {
+        Notification.Builder b = new Notification.Builder(this, CHANNEL)
+                .setContentTitle("RVC AI翻唱")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentIntent(pi)
+                .setOngoing(true);
+        if (progress >= 0) b.setProgress(100, Math.max(0, Math.min(100, progress)), false);
+        else b.setProgress(0, 0, false);
+        return b.build();
+    }
+
+    private void updateNotification(String text) {
+        updateNotificationProgress(text, -1);
+    }
+
+    private void updateNotificationProgress(String text, int progress) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIF_ID, buildNotif(text, progress, null));
+    }
+
+    private void acquireWake() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rvcmobile:engine");
+                wakeLock.acquire(3 * 60 * 60 * 1000L);
+            }
+        } catch (Throwable t) { log("WakeLock 警告：" + t); }
+    }
+
+    private void releaseWake() {
+        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) {}
+        wakeLock = null;
+    }
+
+    private String readAssetText(String name) throws IOException {
+        try (InputStream in = getAssets().open(name)) {
+            byte[] b = new byte[Math.max(1024, in.available())];
+            int off = 0, n;
+            while ((n = in.read(b, off, b.length - off)) > 0) {
+                off += n;
+                if (off == b.length) {
+                    byte[] bigger = new byte[b.length * 2];
+                    System.arraycopy(b, 0, bigger, 0, off);
+                    b = bigger;
+                }
+            }
+            return new String(b, 0, off, StandardCharsets.UTF_8);
+        }
+    }
+
+    public List<JSONObject> getBundles() throws Exception {
+        List<JSONObject> list = new ArrayList<>();
+        JSONObject root = new JSONObject(readAssetText("bundles.json"));
+        JSONArray arr = root.getJSONArray("bundles");
+        for (int i = 0; i < arr.length(); i++) list.add(arr.getJSONObject(i));
+        return list;
+    }
+
+    public File nativeFile(String name) { return new File(nativeLibDir, name); }
+
+    public boolean nativeToolsOk() {
+        String[] names = {"libproot.so", "libproot_loader.so", "libproot_loader32.so", "libtalloc2.so", "libandroid-shmem.so"};
+        for (String n : names) {
+            File f = nativeFile(n);
+            if (!f.isFile() || f.length() == 0) return false;
+        }
+        return true;
+    }
+
+    public boolean isStageDone(JSONObject b) {
+        try {
+            String sha = b.getString("sha256");
+            File mark = new File(stateDir, b.getString("id") + ".done");
+            File check = new File(rootfs, b.getString("check"));
+            return mark.isFile() && sha.equals(readSmallText(mark)) && check.isFile() && check.length() > 0;
+        } catch (Exception e) { return false; }
+    }
+
+    public boolean areBundlesExtracted() {
+        try {
+            for (JSONObject b : getBundles()) if (!isStageDone(b)) return false;
+            return true;
+        } catch (Exception e) { return false; }
+    }
+
+    public boolean isRuntimeReady() { return areBundlesExtracted(); }
+
+    public String statusSummary() {
+        boolean nat = nativeToolsOk();
+        int done = 0, total = 0;
+        try {
+            List<JSONObject> bs = getBundles();
+            total = bs.size();
+            for (JSONObject b : bs) if (isStageDone(b)) done++;
+        } catch (Exception ignored) {}
+        StatFs st = new StatFs(getFilesDir().getAbsolutePath());
+        long freeGb = (long) (st.getAvailableBlocksLong() * st.getBlockSizeLong() / (1024.0 * 1024 * 1024) * 10) / 10;
+        return "proot/loader: " + (nat ? "已打包 ✓" : "缺失 ✗")
+                + "\n离线分卷: " + done + "/" + total + " 已就绪"
+                + "\n一键翻唱环境: " + (areBundlesExtracted() ? "已安装 ✓" : "待初始化")
+                + "\n官方 WebUI: " + (webUiRunning ? ("运行中 " + webUiUrl) : "未运行")
+                + "\n剩余存储: " + freeGb + " GB（首次解包建议预留 10 GB）";
+    }
+
+    public long totalUncompressedBytes() {
+        long sum = 0;
+        try {
+            for (JSONObject b : getBundles()) sum += b.getLong("uncompressed");
+        } catch (Exception ignored) {}
+        return sum;
+    }
+
+    public void startInstall(boolean force) {
+        synchronized (taskLock) {
+            if (busy) { log("已有任务在运行：" + busyLabel); return; }
+            busy = true; busyLabel = "正在离线解包运行环境";
+            installCancel = false;
+        }
+        acquireWake();
+        notifyChanged();
+        taskExecutor.execute(() -> {
+            try {
+                if (!nativeToolsOk()) throw new IOException("native proot/loader 文件缺失，安装包不完整");
+                if (force) {
+                    File[] marks = stateDir.listFiles();
+                    if (marks != null) for (File m : marks) m.delete();
+                    // Remove only rootfs payload when forced; preserve user imported models below if present.
+                    log("开始强制重新解包所有分卷");
+                }
+                long need = totalUncompressedBytes() + 1024L * 1024 * 1024;
+                StatFs st = new StatFs(getFilesDir().getAbsolutePath());
+                long free = st.getAvailableBlocksLong() * st.getBlockSizeLong();
+                log(String.format(Locale.CHINA, "可用存储 %.1f GB，预计解包后需要约 %.1f GB", free / 1e9, need / 1e9));
+                if (!force && free < totalUncompressedBytes() && !areBundlesExtracted()) {
+                    throw new IOException("可用存储空间不足：解包后约需 " + (need / 1073741824) + " GB，建议预留 10 GB 后重试");
+                }
+                List<JSONObject> bundles = getBundles();
+                for (int i = 0; i < bundles.size(); i++) {
+                    if (installCancel) throw new IOException("用户取消解包");
+                    JSONObject b = bundles.get(i);
+                    if (isStageDone(b) && !force) {
+                        log("跳过已完整安装的组件：" + b.getString("desc"));
+                        continue;
+                    }
+                    extractBundle(b, i + 1, bundles.size(), force);
+                }
+                if (installCancel) throw new IOException("用户取消解包");
+                syncRuntimeScripts();
+                log("全部离线分卷解包完成，开始自检 proot/loader/Conda/PyTorch…");
+                int rc = runSelfCheckBlocking();
+                if (rc != 0) {
+                    log("自检返回非零退出码 " + rc + "。文件已解包，可在“环境”页点击“重新自检”，或开启禁用 seccomp 后重试。若提示 loader 找不到，请确认 proot-tmp 目录绑定日志。");
+                } else {
+                    log("环境自检通过：proot + loader + Conda + PyTorch 已就绪！");
+                }
+            } catch (Throwable t) {
+                log("初始化失败：" + rootCauseText(t));
+                Log.e(TAG, "install failed", t);
+            } finally {
+                busy = false; busyLabel = "";
+                releaseWake();
+                notifyChanged();
+            }
+        });
+    }
+
+    private ApkBundleReader externalBundleReader;
+    private android.os.ParcelFileDescriptor externalBundlePfd;
+
+    public synchronized String setLocalFullApk(Uri uri) throws Exception {
+        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+        catch (Throwable ignored) {}
+        getPrefs().edit().putString("localFullApkUri", uri.toString()).apply();
+        closeExternalBundleZip();
+        try {
+            ApkBundleReader r = ensureExternalReader();
+            if (r == null) throw new IOException("系统返回的文件句柄为空");
+            int found = 0;
+            java.util.List<JSONObject> bs = getBundles();
+            for (JSONObject b : bs) if (r.contains("assets/bundles/" + b.getString("file"))) found++;
+            String msg = "本地全量APK已连接：识别到内置离线分卷 " + found + "/" + bs.size() + " 个（直接按句柄偏移读取原文件，无需重下或复制）";
+            log(msg);
+            return msg;
+        } catch (Throwable t) {
+            log("本地全量APK随机直读未能连接：" + rootCauseText(t) + "（不影响解包，解包时会自动切换顺序流模式读取）");
+            closeExternalBundleZip();
+            // Also verify sequential stream access is at least openable.
+            try (InputStream probe = getContentResolver().openInputStream(uri)) {
+                if (probe == null) throw new IOException("系统文件流打开返回空");
+                byte[] head = new byte[4];
+                int n = probe.read(head);
+                if (n < 4 || head[0] != 'P' || head[1] != 'K') throw new IOException("所选文件不是有效的 APK/ZIP 文件（文件头不是 PK）");
+            }
+            return "本地全量APK顺序流读取通道可用：解包时将使用流式读取原文件（无需重下）";
+        }
+    }
+
+    /** Registers one or more downloaded .tar.xz offline bundle files for extraction from thin APK. */
+    public synchronized String setLocalTarXzBundles(List<Uri> uris) throws Exception {
+        List<JSONObject> bs = getBundles();
+        Map<String, JSONObject> byFile = new HashMap<>();
+        for (JSONObject b : bs) byFile.put(b.getString("file"), b);
+        JSONObject map = new JSONObject(getPrefs().getString("localTarXzUris", "{}"));
+        Set<String> matched = new TreeSet<>();
+        List<String> unknown = new ArrayList<>();
+        for (Uri u : uris) {
+            if (u == null) continue;
+            try { getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Throwable ignored) {}
+            String disp = queryDisplayName(u);
+            JSONObject hit = byFile.get(disp);
+            if (hit == null) {
+                for (Map.Entry<String, JSONObject> e : byFile.entrySet()) {
+                    if (disp != null && (disp.endsWith(e.getKey()) || e.getKey().endsWith(disp))) { hit = e.getValue(); break; }
+                }
+            }
+            if (hit != null) {
+                map.put(hit.getString("file"), u.toString());
+                matched.add(hit.getString("file"));
+            } else {
+                unknown.add(String.valueOf(disp));
+            }
+        }
+        getPrefs().edit().putString("localTarXzUris", map.toString()).apply();
+        List<String> missing = new ArrayList<>();
+        for (JSONObject b : bs) {
+            String fn = b.getString("file");
+            if (!map.optString(fn, "").isEmpty() && !isStageDone(b)) {
+                File probe = null; // size verified on stream open
+            }
+            if (isStageDone(b)) continue;
+            if (map.optString(fn, "").isEmpty()) missing.add(fn);
+        }
+        String msg = "已绑定本地离线分卷（本次匹配 " + matched.size() + " 个）" + (matched.isEmpty() ? "" : "：\n" + String.join("\n", matched));
+        if (!missing.isEmpty()) msg += "\n\n尚未绑定的未完成分卷（" + missing.size() + " 个）：\n" + String.join("\n", missing);
+        if (!unknown.isEmpty()) msg += "\n\n未识别文件名（请保持 Release 原始文件名）：" + String.join(", ", unknown);
+        if (missing.isEmpty()) msg += "\n\n所有未完成分卷均已就绪，点「解包 / 继续初始化（离线）」即可（无需全量 APK）。";
+        log(msg);
+        return msg;
+    }
+
+    public String localTarXzStatus() {
+        try {
+            JSONObject map = new JSONObject(getPrefs().getString("localTarXzUris", "{}"));
+            int n = 0;
+            for (JSONObject b : getBundles()) if (!map.optString(b.getString("file"), "").isEmpty()) n++;
+            return n > 0 ? ("已绑定本地 .tar.xz 分卷 " + n + "/6 个（解包时优先读取）") : "";
+        } catch (Throwable t) { return ""; }
+    }
+
+    private InputStream openLocalTarXzStream(JSONObject b) throws Exception {
+        String fn = b.getString("file");
+        JSONObject map = new JSONObject(getPrefs().getString("localTarXzUris", "{}"));
+        String ustr = map.optString(fn, "");
+        if (ustr.isEmpty()) return null;
+        InputStream in = getContentResolver().openInputStream(Uri.parse(ustr));
+        if (in == null) throw new IOException("无法打开所选分卷：" + fn + "，请重新选择该 .tar.xz 文件");
+        long expected = b.getLong("size");
+        try (android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(Uri.parse(ustr), "r")) {
+            long actual = pfd != null ? pfd.getStatSize() : -1;
+            if (actual > 0 && actual != expected) {
+                in.close();
+                throw new IOException(fn + " 文件大小不符（实际 " + actual + " 字节，应为 " + expected + " 字节），可能是下载不完整，请重新下载完整分卷后重新绑定");
+            }
+        } catch (IOException ioe) { throw ioe; } catch (Throwable ignored) {}
+        log("使用本地绑定的 .tar.xz 分卷：" + fn + "（大小校验一致，无需全量 APK）");
+        return in;
+    }
+
+    private synchronized void closeExternalBundleZip() {
+        if (externalBundleReader != null) { externalBundleReader.close(); externalBundleReader = null; }
+        if (externalBundlePfd != null) { try { externalBundlePfd.close(); } catch (Exception ignored) {} externalBundlePfd = null; }
+    }
+
+    private synchronized ApkBundleReader ensureExternalReader() {
+        if (externalBundleReader != null) return externalBundleReader;
+        String ustr = getPrefs().getString("localFullApkUri", "");
+        if (ustr == null || ustr.isEmpty()) return null;
+        try {
+            android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(Uri.parse(ustr), "r");
+            if (pfd == null) return null;
+            ApkBundleReader r = new ApkBundleReader(pfd.getFileDescriptor());
+            externalBundlePfd = pfd;
+            externalBundleReader = r;
+            return r;
+        } catch (Throwable t) {
+            log("按句柄随机打开全量APK失败，将用顺序流兜底：" + rootCauseText(t));
+            closeExternalBundleZip();
+            return null;
+        }
+    }
+
+    private InputStream openExternalBundleStream(String fileName) throws Exception {
+        String entryPath = "assets/bundles/" + fileName;
+        ApkBundleReader r = ensureExternalReader();
+        if (r != null) {
+            try {
+                log("从本地全量APK按句柄直读分卷（无需二次打开路径）：" + fileName);
+                return r.openEntry(entryPath);
+            } catch (Throwable t) {
+                log("句柄直读分卷异常，切换顺序流模式：" + rootCauseText(t));
+            }
+        }
+        String ustr = getPrefs().getString("localFullApkUri", "");
+        if (ustr == null || ustr.isEmpty()) throw new IOException("尚未指定本地全量APK");
+        Uri uri = Uri.parse(ustr);
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new IOException("无法打开所选全量APK文件流，请重新点击「指定本地全量APK」授权");
+        ZipInputStream zis = new ZipInputStream(new BufferedInputStream(in, 256 * 1024));
+        ZipEntry ze;
+        while ((ze = zis.getNextEntry()) != null) {
+            if (entryPath.equals(ze.getName())) {
+                log("顺序流已定位到分卷：" + fileName);
+                return zis;
+            }
+        }
+        zis.close();
+        throw new IOException("顺序读取整个本地全量APK也未找到分卷 " + fileName + "，请确认选的是最初的全量离线安装包。");
+    }
+
+    public String localFullApkStatus() {
+        String u = getPrefs().getString("localFullApkUri", "");
+        return (u == null || u.isEmpty()) ? "未指定（全量包用户可忽略；精简包未完成解包时需指定）" : ("已指定：" + u);
+    }
+
+    private static String rootCauseText(Throwable t) {
+        StringBuilder sb = new StringBuilder();
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 5) {
+            if (cur.getMessage() != null && !cur.getMessage().isEmpty()) {
+                if (sb.length() > 0) sb.append(" <- ");
+                sb.append(cur.getClass().getSimpleName()).append(": ").append(cur.getMessage());
+            }
+            if (cur.getCause() == cur) break;
+            cur = cur.getCause();
+            depth++;
+        }
+        return sb.length() > 0 ? sb.toString() : t.toString();
+    }
+
+    private void extractBundle(JSONObject b, int idx, int count, boolean force) throws Exception {
+        String fileName = b.getString("file");
+        long total = b.getLong("size");
+        File mark = new File(stateDir, b.getString("id") + ".done");
+        if (mark.exists()) mark.delete();
+        log(String.format(Locale.CHINA, "解包组件 %d/%d：%s（压缩包 %.1f MB）", idx, count, b.getString("desc"), total / 1e6));
+
+        InputStream rawIn;
+        InputStream localTarIn = openLocalTarXzStream(b);
+        if (hasAsset("bundles/" + fileName)) {
+            if (localTarIn != null) localTarIn.close();
+            rawIn = getAssets().open("bundles/" + fileName);
+        } else if (localTarIn != null) {
+            rawIn = localTarIn;
+        } else {
+            rawIn = openExternalBundleStream(fileName);
+        }
+
+        final java.security.MessageDigest shaDigest = java.security.MessageDigest.getInstance("SHA-256");
+        InputStream digestIn = new FilterInputStream(rawIn) {
+            @Override public int read() throws IOException {
+                int v = in.read();
+                if (v >= 0) shaDigest.update((byte) v);
+                return v;
+            }
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                int n = in.read(b, off, len);
+                if (n > 0) shaDigest.update(b, off, n);
+                return n;
+            }
+            @Override public long skip(long n) throws IOException {
+                long skipped = 0;
+                while (skipped < n) {
+                    long s = in.skip(n - skipped);
+                    if (s <= 0) { int c = read(); if (c < 0) break; s = 1; }
+                    skipped += s;
+                }
+                return skipped;
+            }
+        };
+        CountingInput inCounter = new CountingInput(digestIn);
+        File canonicalRoot = rootfs.getCanonicalFile();
+        String rootNorm = rootfs.toPath().toAbsolutePath().normalize().toString();
+        final List<String[]> pendingLinks = new ArrayList<>();
+        try (TarArchiveInputStream tar = new TarArchiveInputStream(
+                new XZInputStream(new BufferedInputStream(inCounter, 256 * 1024)))) {
+            TarArchiveEntry e;
+            long lastUpdate = 0;
+            byte[] buf = new byte[128 * 1024];
+            while ((e = tar.getNextTarEntry()) != null) {
+                if (installCancel) throw new IOException("已取消初始化");
+                String name = e.getName();
+                while (name.startsWith("./")) name = name.substring(2);
+                if (name.isEmpty() || name.equals(".")) continue;
+                final String entryName = name;
+                try {
+                    File target = new File(rootfs, name);
+                    String norm = target.toPath().toAbsolutePath().normalize().toString();
+                    if (!norm.equals(rootNorm) && !norm.startsWith(rootNorm + File.separator)) {
+                        log("跳过不安全路径条目：" + name);
+                        continue;
+                    }
+                    File parent = target.getParentFile();
+                    if (parent != null && !parent.isDirectory()) parent.mkdirs();
+                    if (e.isDirectory()) {
+                        target.mkdirs();
+                        chmodQuietly(target, e.getMode());
+                    } else if (e.isSymbolicLink()) {
+                        if (target.exists() || isSymlink(target)) target.delete();
+                        Os.symlink(e.getLinkName(), target.getAbsolutePath());
+                    } else if (e.isLink()) {
+                        // Android SELinux commonly rejects hardlink() with EACCES on app private dirs.
+                        // Copying the file content is functionally identical inside proot and never fails on link().
+                        String relLink = e.getLinkName();
+                        File src = safeLinkTarget(relLink, canonicalRoot);
+                        if (src != null && src.isFile()) {
+                            materializeHardLink(src, target, e.getMode());
+                        } else {
+                            pendingLinks.add(new String[]{name, relLink, String.valueOf(e.getMode())});
+                        }
+                    } else if (e.isFile()) {
+                        if (!force && target.isFile() && !isSymlink(target) && target.length() == e.getSize()) {
+                            chmodQuietly(target, e.getMode());
+                        } else {
+                            File part = new File(parent, target.getName() + ".part");
+                            if (part.exists()) part.delete();
+                            try (OutputStream out = new FileOutputStream(part)) {
+                                int n;
+                                while ((n = tar.read(buf)) > 0) {
+                                    if (installCancel) throw new IOException("已取消初始化");
+                                    out.write(buf, 0, n);
+                                }
+                                out.flush();
+                            }
+                            if (target.exists() || isSymlink(target)) target.delete();
+                            Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                            chmodQuietly(target, e.getMode());
+                        }
+                    }
+                } catch (IOException ex) {
+                    throw new IOException("解包条目失败 [" + entryName + "]：" + ex.getMessage(), ex);
+                } catch (Throwable ex) {
+                    throw new IOException("解包条目异常 [" + entryName + "]：" + ex, ex);
+                }
+                long now = System.currentTimeMillis();
+                if (now - lastUpdate > 700) {
+                    lastUpdate = now;
+                    int pct = total > 0 ? (int) (inCounter.bytes * 100L / total) : 0;
+                    updateNotificationProgress(b.getString("desc"), pct);
+                    log(String.format(Locale.CHINA, "  组件 %d/%d 进度 %d%%（已读取压缩流 %.1f MB）", idx, count, Math.min(100, pct), inCounter.bytes / 1e6));
+                }
+            }
+            // Resolve any hard-link entries whose source appeared later in the archive.
+            for (String[] pl : pendingLinks) {
+                try {
+                    File src = safeLinkTarget(pl[1], canonicalRoot);
+                    File dst = new File(rootfs, pl[0]);
+                    if (src != null && src.isFile()) {
+                        materializeHardLink(src, dst, Integer.parseInt(pl[2]));
+                    } else {
+                        log("警告：链接目标未找到，已跳过非关键硬链接 " + pl[0]);
+                    }
+                } catch (Throwable t) {
+                    log("警告：补齐硬链接副本失败 " + pl[0] + "：" + t.getMessage());
+                }
+            }
+        }
+        String hex = toHex(shaDigest.digest());
+        String expected = b.optString("sha256", "");
+        if (!expected.isEmpty() && !expected.equalsIgnoreCase(hex)) {
+            throw new IOException("分卷 SHA-256 校验不一致（文件可能损坏或选错全量包）：" + fileName);
+        }
+        writeSmallText(mark, b.getString("sha256"));
+        log("组件完成（SHA-256 校验通过）：" + b.getString("desc"));
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte v : bytes) sb.append(String.format(Locale.US, "%02x", v & 0xff));
+        return sb.toString();
+    }
+
+    private void materializeHardLink(File src, File target, int mode) throws Exception {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        File part = new File(parent, target.getName() + ".part");
+        if (part.exists()) part.delete();
+        byte[] buf = new byte[128 * 1024];
+        try (InputStream in = new BufferedInputStream(new FileInputStream(src)); OutputStream out = new FileOutputStream(part)) {
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        }
+        if (target.exists() || isSymlink(target)) target.delete();
+        Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        chmodQuietly(target, mode);
+    }
+
+    private static File safeLinkTarget(String linkName, File canonicalRoot) {
+        try {
+            String clean = linkName.startsWith("./") ? linkName.substring(2) : linkName;
+            while (clean.startsWith("/")) clean = clean.substring(1);
+            File f = new File(canonicalRoot, clean);
+            String rootPath = canonicalRoot.getCanonicalPath();
+            String c = f.getCanonicalPath();
+            if (!c.startsWith(rootPath + File.separator) && !c.equals(rootPath)) return null;
+            return f;
+        } catch (Exception e) { return null; }
+    }
+
+    private boolean isSymlink(File f) {
+        try { return Files.isSymbolicLink(f.toPath()); } catch (Throwable t) { return false; }
+    }
+
+    private void chmodQuietly(File f, int mode) {
+        try {
+            int m = mode & 0777;
+            if (m == 0) m = 0644;
+            Os.chmod(f.getAbsolutePath(), m);
+        } catch (Throwable t) {
+            f.setReadable(true, false);
+            f.setExecutable((mode & 0111) != 0, false);
+        }
+    }
+
+    public void cancelTask() {
+        installCancel = true;
+        taskCancel = true;
+        Process p = taskProcess;
+        if (p != null) killProcessTree(p);
+    }
+
+    public void runSelfCheckAsync() {
+        synchronized (taskLock) {
+            if (busy) { log("已有任务在运行：" + busyLabel); return; }
+            busy = true; busyLabel = "正在自检环境";
+        }
+        taskExecutor.execute(() -> {
+            try { runSelfCheckBlocking(); }
+            catch (Throwable t) { log("自检异常：" + t); }
+            finally { busy = false; busyLabel = ""; notifyChanged(); }
+        });
+    }
+
+    private int runSelfCheckBlocking() throws Exception {
+        log("=== 自检 1/2：proot 与 loader 直接运行 guest /usr/bin/bash ===");
+        List<String> guest = new ArrayList<>();
+        guest.add("/usr/bin/bash"); guest.add("-c");
+        guest.add("uname -m; ls -ld /dev/shm /tmp; ls -l /lib/ld-linux-aarch64.so.1 /opt/conda/envs/rvc/bin/python3.12 /usr/bin/ffmpeg; ffmpeg -version | head -n 1");
+        int rc1 = runProotGuest(guest, 120000, true);
+        log("bash/动态链接器自检退出码：" + rc1);
+        log("=== 自检 2/2：Conda Python + PyTorch + 多进程信号量锁 ===");
+        List<String> py = new ArrayList<>();
+        py.add("/opt/conda/envs/rvc/bin/python"); py.add("-c");
+        py.add("import sys, os, torch, soundfile, multiprocessing as mp; l=mp.Lock(); l.acquire(); l.release(); print('RVC_PY_OK', sys.version.split()[0], torch.__version__, 'dev_shm_writable=', os.access('/dev/shm', os.W_OK), 'mp_lock=OK')");
+        int rc2 = runProotGuest(py, 120000, true);
+        log("Python/PyTorch 自检退出码：" + rc2);
+        return (rc1 == 0 && rc2 == 0) ? 0 : (rc1 != 0 ? rc1 : rc2);
+    }
+
+    public List<String> buildProotArgs(List<String> guestCommand, String cwd) {
+        List<String> a = new ArrayList<>();
+        a.add(nativeFile("libproot.so").getAbsolutePath());
+        a.add("-0");
+        a.add("-r"); a.add(rootfs.getAbsolutePath());
+        a.add("-w"); a.add(cwd != null ? cwd : "/opt/rvc/RVC");
+        a.add("-b"); a.add("/dev");
+        if (shmDir == null) shmDir = new File(getFilesDir(), "shm");
+        shmDir.mkdirs();
+        if (!prootTmpDir.exists()) prootTmpDir.mkdirs();
+        try { Os.chmod(shmDir.getAbsolutePath(), 01777); } catch (Throwable ignored) {}
+        try { Os.chmod(prootTmpDir.getAbsolutePath(), 01777); } catch (Throwable ignored) {}
+        // Override /dev/shm from host /dev bind: Android lacks a writable /dev/shm for guest POSIX sem_open.
+        a.add("-b"); a.add(shmDir.getAbsolutePath() + ":/dev/shm");
+        a.add("-b"); a.add("/proc");
+        a.add("-b"); a.add("/sys");
+        String nl = nativeLibDir.getAbsolutePath();
+        a.add("-b"); a.add(nl + ":" + nl); // guest execve(loader) resolves the exact same absolute path
+        String tmp = prootTmpDir.getAbsolutePath();
+        a.add("-b"); a.add(tmp + ":/tmp");
+        a.add("-b"); a.add(tmp + ":" + tmp);
+        a.add("-b"); a.add(sharedDir.getAbsolutePath() + ":/mnt/rvc");
+        List<String> extraBinds = new ArrayList<>();
+        List<String> extraEnv = new ArrayList<>();
+        File extraConf = new File(rootfs, "opt/rvc/config/proot_extra.conf");
+        if (extraConf.isFile()) {
+            try (BufferedReader br = new BufferedReader(new java.io.InputStreamReader(new FileInputStream(extraConf), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    if (line.startsWith("bind=")) {
+                        String spec = line.substring(5);
+                        int c = spec.indexOf(':');
+                        if (c > 0 && c < spec.length() - 1) {
+                            String h = spec.substring(0, c), g = spec.substring(c + 1);
+                            if (g.startsWith("/") && new File(h).exists()) {
+                                extraBinds.add("-b"); extraBinds.add(h + ":" + g);
+                            }
+                        }
+                    } else if (line.startsWith("env=")) {
+                        String kv = line.substring(4);
+                        int eq = kv.indexOf('=');
+                        if (eq > 0) extraEnv.add(kv);
+                    }
+                }
+            } catch (Throwable t) { log("读取 proot_extra.conf 警告：" + t.getMessage()); }
+        }
+        for (int i = 0; i < extraBinds.size(); i += 2) { a.add(extraBinds.get(i)); a.add(extraBinds.get(i + 1)); }
+        a.add("/usr/bin/env");
+        a.add("HOME=/root");
+        a.add("PATH=/opt/conda/envs/rvc/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        a.add("LD_LIBRARY_PATH=/opt/conda/envs/rvc/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu");
+        int th = getPrefs().getInt("threads", defaultThreads());
+        a.add("OMP_NUM_THREADS=" + th);
+        a.add("OMP_THREAD_LIMIT=" + th);
+        a.add("OPENBLAS_NUM_THREADS=" + th);
+        a.add("MKL_NUM_THREADS=" + th);
+        a.add("NUMEXPR_NUM_THREADS=" + th);
+        a.add("RVC_CPU_THREADS=" + th);
+        a.add("TMPDIR=/tmp");
+        a.add("JOBLIB_TEMP_FOLDER=/tmp");
+        a.add("GRADIO_ANALYTICS_ENABLED=False");
+        a.add("HF_HUB_DISABLE_TELEMETRY=1");
+        a.add("NO_PROXY=127.0.0.1,localhost");
+        a.add("no_proxy=127.0.0.1,localhost");
+        a.addAll(extraEnv);
+        a.addAll(guestCommand);
+        return a;
+    }
+
+    private Map<String, String> prootOuterEnv() {
+        Map<String, String> env = new HashMap<>();
+        String nl = nativeLibDir.getAbsolutePath();
+        env.put("LD_LIBRARY_PATH", nl);
+        env.put("PROOT_LOADER", new File(nl, "libproot_loader.so").getAbsolutePath());
+        env.put("PROOT_LOADER_32", new File(nl, "libproot_loader32.so").getAbsolutePath());
+        env.put("PROOT_TMP_DIR", prootTmpDir.getAbsolutePath());
+        if (getPrefs().getBoolean("noSeccomp", true)) env.put("PROOT_NO_SECCOMP", "1");
+        env.put("LC_ALL", "C.UTF-8");
+        env.put("LANG", "C.UTF-8");
+        return env;
+    }
+
+    public int runProotGuest(List<String> guest, long timeoutMs, boolean logOutput) throws Exception {
+        List<String> full = buildProotArgs(guest, "/opt/rvc/RVC");
+        ProcessBuilder pb = new ProcessBuilder(full);
+        pb.environment().putAll(prootOuterEnv());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        ProcessResultHolder holder = new ProcessResultHolder();
+        Thread reader = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    synchronized (holder.lines) { holder.lines.add(line); }
+                    if (logOutput) log(line);
+                }
+            } catch (IOException ignored) {}
+        });
+        reader.start();
+        long end = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < end) {
+            try { return p.exitValue(); }
+            catch (IllegalThreadStateException e) { Thread.sleep(500); }
+        }
+        killProcessTree(p);
+        reader.join(3000);
+        throw new IOException("自检超时，已终止 proot 进程");
+    }
+
+    private static class ProcessResultHolder {
+        final List<String> lines = new ArrayList<>();
+    }
+
+    public void startWebUi(boolean openWhenReady) {
+        if (webUiRunning || webProcess != null) {
+            log("官方 WebUI 已在运行：" + webUiUrl);
+            autoOpenWebUi = openWhenReady;
+            notifyChanged();
+            return;
+        }
+        if (!areBundlesExtracted()) {
+            log("请先完成离线环境初始化，再启动官方 WebUI。");
+            return;
+        }
+        autoOpenWebUi = openWhenReady;
+        webStopping = false;
+        webUiRunning = true;
+        acquireWake();
+        log("正在启动官方 RVC WebUI（首次加载 Gradio 与检查模型目录需要几十秒）…");
+        notifyChanged();
+        webExecutor.execute(() -> {
+            try {
+                int port = findFreePort();
+                final String url = "http://127.0.0.1:" + port;
+                webUiUrl = url;
+                List<String> guest = new ArrayList<>();
+                guest.add("/opt/conda/envs/rvc/bin/python"); guest.add("-u"); guest.add("webui.py");
+                guest.add("--port"); guest.add(String.valueOf(port)); guest.add("--noautoopen");
+                List<String> full = buildProotArgs(guest, "/opt/rvc/RVC");
+                ProcessBuilder pb = new ProcessBuilder(full);
+                pb.environment().putAll(prootOuterEnv());
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                webProcess = p;
+                Thread reader = new Thread(() -> {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) log("[WebUI] " + line);
+                    } catch (IOException ignored) {}
+                });
+                reader.start();
+                boolean ready = false;
+                long deadline = System.currentTimeMillis() + 240000;
+                while (!webStopping && p == webProcess && System.currentTimeMillis() < deadline) {
+                    try {
+                        URL u = new URL(url);
+                        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                        c.setConnectTimeout(1500); c.setReadTimeout(2000);
+                        int code = c.getResponseCode();
+                        c.disconnect();
+                        if (code >= 200 && code < 500) { ready = true; break; }
+                    } catch (Exception ignored) {}
+                    Thread.sleep(2000);
+                }
+                if (ready && !webStopping) {
+                    log("官方 WebUI 已就绪：" + url);
+                    notifyChanged();
+                    if (autoOpenWebUi) {
+                        autoOpenWebUi = false;
+                        Intent it = new Intent(this, WebUiActivity.class);
+                        it.putExtra("url", url);
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(it);
+                    }
+                } else if (!webStopping) {
+                    log("WebUI 启动超时，请查看上方日志中的 Python/Gradio 报错。");
+                }
+                int code = p.waitFor();
+                log("官方 WebUI 进程退出，退出码 " + code);
+            } catch (Throwable t) {
+                if (!webStopping) log("WebUI 运行异常：" + t);
+            } finally {
+                webProcess = null;
+                webUiRunning = false;
+                webUiUrl = "";
+                if (!busy) releaseWake();
+                notifyChanged();
+            }
+        });
+    }
+
+    public void stopWebUi() {
+        webStopping = true;
+        autoOpenWebUi = false;
+        Process p = webProcess;
+        if (p != null) killProcessTree(p);
+        webProcess = null;
+        webUiRunning = false;
+        webUiUrl = "";
+        notifyChanged();
+    }
+
+    private int findFreePort() {
+        for (int port = 7865; port < 7900; port++) {
+            try (ServerSocket ss = new ServerSocket()) {
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress("127.0.0.1", port));
+                return port;
+            } catch (Exception ignored) {}
+        }
+        return 7865;
+    }
+
+    public void startCover(final Map<String, Object> params) {
+        synchronized (taskLock) {
+            if (busy) { log("已有任务在运行：" + busyLabel); return; }
+            busy = true; busyLabel = "AI 翻唱推理中";
+            taskCancel = false;
+        }
+        acquireWake();
+        notifyChanged();
+        taskExecutor.execute(() -> {
+            try {
+                if (!areBundlesExtracted()) throw new IOException("请先完成离线环境初始化");
+                syncRuntimeScripts();
+                String model = (String) params.get("model");
+                if (model == null || model.isEmpty()) throw new IOException("请先导入并在模型页刷新选择一个 RVC 音色 .pth");
+                if (webUiRunning) {
+                    log("翻唱需要较多内存，已自动暂停完整 WebUI（可在翻唱完成后重新启动）。");
+                    stopWebUi();
+                    Thread.sleep(1500);
+                }
+                String resumeJobId = String.valueOf(params.getOrDefault("resumeJobId", "")).trim();
+                if ("null".equals(resumeJobId)) resumeJobId = "";
+                if (!resumeJobId.isEmpty() && !resumeJobId.matches("job_[0-9]+")) throw new IOException("非法的任务 ID");
+
+                File inputsDir = new File(sharedDir, "inputs");
+                inputsDir.mkdirs();
+                String jobId;
+                File hostInput;
+                String inName, audioName, accompInputName;
+                long startTime;
+
+                if (!resumeJobId.isEmpty()) {
+                    // Resume in place: reuse original input file and original job directory so segment cache hits.
+                    jobId = resumeJobId;
+                    File hostJobDirPrev = new File(sharedDir, "outputs/" + jobId);
+                    JSONObject oldMeta = readJsonFile(new File(hostJobDirPrev, "job_meta.json"));
+                    String savedInPath = oldMeta != null ? oldMeta.optString("hostInputPath", "") : "";
+                    if (savedInPath.isEmpty()) savedInPath = String.valueOf(params.getOrDefault("hostInputPath", ""));
+                    hostInput = new File(savedInPath);
+                    if (!hostInput.isFile()) throw new IOException("该历史任务的原输入音频已不在本地，无法直接续推。请重新选音频点开始（相同分段仍会命中断点缓存）。");
+                    inName = hostInput.getName();
+                    if (!hostInput.getParentFile().getCanonicalPath().equals(inputsDir.getCanonicalPath())) {
+                        File moved = new File(inputsDir, "song_" + System.currentTimeMillis() + "_" + safeName(inName));
+                        try (InputStream in = new FileInputStream(hostInput); OutputStream out = new FileOutputStream(moved)) { copyStream(in, out); }
+                        hostInput = moved;
+                        inName = hostInput.getName();
+                    }
+                    audioName = oldMeta != null ? oldMeta.optString("audioName", inName) : inName;
+                    startTime = oldMeta != null ? oldMeta.optLong("startTime", System.currentTimeMillis()) : System.currentTimeMillis();
+                    accompInputName = oldMeta != null ? oldMeta.optString("accompInputName", "") : "";
+                    log("续推历史任务 " + jobId + "（原音频：" + audioName + "，复用原任务目录与分段缓存）");
+                } else {
+                    Uri audioUri = Uri.parse((String) params.get("audioUri"));
+                    audioName = String.valueOf(params.getOrDefault("audioName", "input.wav"));
+                    inName = "song_" + System.currentTimeMillis() + "_" + safeName(audioName);
+                    hostInput = new File(inputsDir, inName);
+                    log("复制选中音频到本地工作目录：" + inName);
+                    try (InputStream in = getContentResolver().openInputStream(audioUri); OutputStream out = new FileOutputStream(hostInput)) {
+                        if (in == null) throw new IOException("无法读取选中的音频 URI");
+                        copyStream(in, out);
+                    }
+                    jobId = "job_" + System.currentTimeMillis();
+                    startTime = System.currentTimeMillis();
+                    accompInputName = String.valueOf(params.getOrDefault("accompInputName", ""));
+                    if ("null".equals(accompInputName)) accompInputName = "";
+                }
+
+                File hostJobDir = new File(sharedDir, "outputs/" + jobId);
+                hostJobDir.mkdirs();
+                currentSegmentsDir = new File(hostJobDir, "segments").getAbsolutePath();
+                new File(hostJobDir, "segments").mkdirs();
+                getPrefs().edit().putString("lastSegmentsDir", currentSegmentsDir).putString("currentJobId", jobId).apply();
+
+                String format = String.valueOf(params.getOrDefault("format", "wav"));
+                // Persist job metadata so unfinished tasks can be resumed even after process kill or App restart.
+                try {
+                    JSONObject m = new JSONObject();
+                    m.put("jobId", jobId);
+                    m.put("audioName", audioName);
+                    m.put("hostInputPath", hostInput.getAbsolutePath());
+                    m.put("accompInputName", accompInputName);
+                    m.put("model", model);
+                    m.put("pitch", params.getOrDefault("pitch", 0));
+                    m.put("indexRate", params.getOrDefault("indexRate", 0.3f));
+                    m.put("rmsMix", params.getOrDefault("rmsMix", 1.0f));
+                    m.put("protect", params.getOrDefault("protect", 0.33f));
+                    m.put("vocalGain", params.getOrDefault("vocalGain", 1.0f));
+                    m.put("accompGain", params.getOrDefault("accompGain", 0.85f));
+                    m.put("format", format);
+                    m.put("skipSeparation", Boolean.TRUE.equals(params.get("skipSeparation")));
+                    m.put("segSec", params.getOrDefault("segSec", 15));
+                    m.put("startTime", startTime);
+                    m.put("updatedTime", System.currentTimeMillis());
+                    File mf = new File(hostJobDir, "job_meta.json");
+                    File mtmp = new File(hostJobDir, "job_meta.json.tmp");
+                    writeSmallText(mtmp, m.toString());
+                    if (!mtmp.renameTo(mf)) writeSmallText(mf, m.toString());
+                } catch (Throwable me) {
+                    log("写入任务元数据警告：" + me.getMessage());
+                }
+
+                List<String> guest = new ArrayList<>();
+                guest.add("/opt/conda/envs/rvc/bin/python"); guest.add("-u"); guest.add("/opt/rvc/scripts/cover_pipeline.py");
+                guest.add("--input"); guest.add("/mnt/rvc/inputs/" + inName);
+                guest.add("--model"); guest.add(model);
+                guest.add("--pitch"); guest.add(String.valueOf(params.getOrDefault("pitch", 0)));
+                guest.add("--index-rate"); guest.add(String.valueOf(params.getOrDefault("indexRate", 0.3f)));
+                guest.add("--rms-mix-rate"); guest.add(String.valueOf(params.getOrDefault("rmsMix", 1.0f)));
+                guest.add("--protect"); guest.add(String.valueOf(params.getOrDefault("protect", 0.33f)));
+                guest.add("--vocal-gain"); guest.add(String.valueOf(params.getOrDefault("vocalGain", 1.0f)));
+                guest.add("--accompaniment-gain"); guest.add(String.valueOf(params.getOrDefault("accompGain", 0.85f)));
+                guest.add("--format"); guest.add(format);
+                guest.add("--job-dir"); guest.add("/mnt/rvc/outputs/" + jobId);
+                guest.add("--threads"); guest.add(String.valueOf(getPrefs().getInt("threads", defaultThreads())));
+                guest.add("--segment-sec"); guest.add(String.valueOf(params.getOrDefault("segSec", 15)));
+                guest.add("--result-json"); guest.add("/mnt/rvc/outputs/" + jobId + "/result.json");
+                if (Boolean.TRUE.equals(params.get("skipSeparation"))) guest.add("--skip-separation");
+                if (accompInputName != null && !accompInputName.isEmpty() && new File(inputsDir, accompInputName).isFile()) {
+                    guest.add("--accompaniment"); guest.add("/mnt/rvc/inputs/" + new File(accompInputName).getName());
+                }
+
+                ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
+                pb.environment().putAll(prootOuterEnv());
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                taskProcess = p;
+                final StringBuilder lastLines = new StringBuilder();
+                BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    log(line);
+                    lastLines.append(line).append('\n');
+                    if (lastLines.length() > 4000) lastLines.delete(0, lastLines.length() - 3000);
+                }
+                int code = p.waitFor();
+                if (taskCancel) throw new IOException("用户取消翻唱（已算完的分段已保留，可在历史记录点击继续推理）");
+                File outFile = new File(hostJobDir, "ai_cover." + format);
+                if (code != 0 || !outFile.isFile()) {
+                    throw new IOException("翻唱任务未完成（退出码 " + code + "）。已算完的片段仍可在下方「分段试听」播放，也可到「历史记录」点该任务的「继续推理」从断点接上。");
+                }
+                getPrefs().edit().putString("lastOutput", outFile.getAbsolutePath()).apply();
+                log("翻唱成品已生成：" + outFile.getAbsolutePath());
+            } catch (Throwable t) {
+                log("翻唱结束（异常）：" + t.getMessage());
+            } finally {
+                taskProcess = null;
+                busy = false; busyLabel = "";
+                releaseWake();
+                notifyChanged();
+            }
+        });
+    }
+
+    private static JSONObject readJsonFile(File f) {
+        try {
+            if (!f.isFile()) return null;
+            byte[] b = Files.readAllBytes(f.toPath());
+            return new JSONObject(new String(b, StandardCharsets.UTF_8));
+        } catch (Throwable t) { return null; }
+    }
+
+    private static void writeJsonAtomic(JSONObject m, File f) throws IOException {
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) { out.write(m.toString().getBytes(StandardCharsets.UTF_8)); }
+        if (!tmp.renameTo(f)) { writeBytesDirect(f, m.toString()); try { tmp.delete(); } catch (Throwable ignored) {} }
+    }
+
+    private static void writeBytesDirect(File f, String s) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(f)) { out.write(s.getBytes(StandardCharsets.UTF_8)); }
+    }
+
+    /** Copies an audio Uri into shared inputs so resume can access it without SAF permission. Returns stored filename. */
+    public String copyUriToSharedInputs(Uri uri, String prefix) throws Exception {
+        File inputsDir = new File(sharedDir, "inputs");
+        inputsDir.mkdirs();
+        String disp = queryDisplayName(uri);
+        String name = prefix + "_" + System.currentTimeMillis() + "_" + safeName(disp);
+        File dst = new File(inputsDir, name);
+        try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(dst)) {
+            if (in == null) throw new IOException("无法读取音频文件");
+            copyStream(in, out);
+        }
+        return name;
+    }
+
+    public List<JSONObject> listCoverHistory() {
+        List<JSONObject> list = new ArrayList<>();
+        File outRoot = new File(sharedDir, "outputs");
+        File[] dirs = outRoot.listFiles((d, n) -> n.startsWith("job_") && new File(d, n).isDirectory());
+        if (dirs == null) return list;
+        java.util.Arrays.sort(dirs, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        for (File d : dirs) {
+            try {
+                JSONObject meta = readJsonFile(new File(d, "job_meta.json"));
+                String fmt = meta != null ? meta.optString("format", "wav") : "wav";
+                File outF = new File(d, "ai_cover." + fmt);
+                File vocalF = new File(d, "converted_vocal.wav");
+                File accF = new File(d, "original_accompaniment.wav");
+                if (!accF.isFile()) accF = new File(d, "used_accompaniment.wav");
+                File segDir = new File(d, "segments");
+                File[] segs = segDir.isDirectory() ? segDir.listFiles((dd, n) -> n.startsWith("seg_") && n.endsWith(".wav")) : null;
+                JSONObject o = new JSONObject();
+                String jobId = d.getName();
+                o.put("jobId", jobId);
+                o.put("dir", d.getAbsolutePath());
+                o.put("segDir", segDir.getAbsolutePath());
+                o.put("segCount", segs != null ? segs.length : 0);
+                o.put("finished", outF.isFile());
+                o.put("outPath", outF.isFile() ? outF.getAbsolutePath() : "");
+                o.put("vocalPath", vocalF.isFile() ? vocalF.getAbsolutePath() : "");
+                o.put("accompPath", accF.isFile() ? accF.getAbsolutePath() : "");
+                o.put("hasMeta", meta != null);
+                o.put("audioName", meta != null ? meta.optString("audioName", jobId) : jobId);
+                o.put("model", meta != null ? meta.optString("model", "") : "");
+                o.put("pitch", meta != null ? meta.optInt("pitch", 0) : 0);
+                o.put("segSec", meta != null ? meta.optInt("segSec", 15) : 15);
+                o.put("skipSeparation", meta != null && meta.optBoolean("skipSeparation", false));
+                o.put("startTime", meta != null ? meta.optLong("startTime", d.lastModified()) : d.lastModified());
+                list.add(o);
+            } catch (Throwable ignored) {}
+        }
+        java.util.Collections.sort(list, (a, b) -> Long.compare(b.optLong("startTime", 0), a.optLong("startTime", 0)));
+        return list;
+    }
+
+    public void resumeCoverJob(String jobId) {
+        if (jobId == null || !jobId.matches("job_[0-9]+")) { log("非法的历史任务 ID"); return; }
+        File d = new File(sharedDir, "outputs/" + jobId);
+        JSONObject m = readJsonFile(new File(d, "job_meta.json"));
+        if (m == null) {
+            log("该任务来自旧版本，未保存完整参数，无法一键续推。请重新选择同一音频与参数点开始，已算分段仍会命中缓存。");
+            return;
+        }
+        Map<String, Object> p = new HashMap<>();
+        p.put("resumeJobId", jobId);
+        p.put("hostInputPath", m.optString("hostInputPath", ""));
+        p.put("audioName", m.optString("audioName", "audio"));
+        p.put("model", m.optString("model", ""));
+        p.put("pitch", m.optInt("pitch", 0));
+        p.put("indexRate", (float) m.optDouble("indexRate", 0.3));
+        p.put("rmsMix", (float) m.optDouble("rmsMix", 1.0));
+        p.put("protect", (float) m.optDouble("protect", 0.33));
+        p.put("vocalGain", (float) m.optDouble("vocalGain", 1.0));
+        p.put("accompGain", (float) m.optDouble("accompGain", 0.85));
+        p.put("format", m.optString("format", "wav"));
+        p.put("skipSeparation", m.optBoolean("skipSeparation", false));
+        p.put("segSec", m.optInt("segSec", 15));
+        startCover(p);
+    }
+
+    public boolean deleteCoverJob(String jobId) {
+        if (jobId == null || !jobId.matches("job_[0-9]+")) return false;
+        File d = new File(sharedDir, "outputs/" + jobId);
+        try {
+            File cf = new File(d, "cache_dir_name.txt");
+            if (cf.isFile()) {
+                String cn = readSmallText(cf).trim();
+                if (cn.matches("[A-Za-z0-9]+")) deleteTreeQuietly(new File(outCacheRoot(), cn));
+            }
+            deleteTreeQuietly(d);
+            String lastOut = getPrefs().getString("lastOutput", "");
+            if (!lastOut.isEmpty() && lastOut.startsWith(d.getAbsolutePath() + File.separator)) {
+                getPrefs().edit().remove("lastOutput").apply();
+            }
+            return !d.exists();
+        } catch (Throwable t) { log("删除历史失败：" + t.getMessage()); return false; }
+    }
+
+    private File outCacheRoot() { return new File(sharedDir, "outputs/.seg_cache"); }
+
+    private static void deleteTreeQuietly(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteTreeQuietly(k);
+        }
+        try { f.delete(); } catch (Throwable ignored) {}
+    }
+
+    public boolean isBusy() { return busy; }
+    public String getBusyLabel() { return busyLabel; }
+
+    private void killProcessTree(Process p) {
+        try {
+            int pid = (int) p.pid();
+            if (pid > 0) Os.kill(-pid, 9);
+        } catch (Throwable ignored) {}
+        try { p.destroy(); } catch (Throwable ignored) {}
+        try {
+            if (!p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly();
+        } catch (Throwable t) { try { p.destroyForcibly(); } catch (Throwable ignored) {} }
+    }
+
+    public File[] listVoiceModels() {
+        File dir = new File(rvcDir, "assets/weights");
+        File[] fs = dir.listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".pth"));
+        return fs == null ? new File[0] : fs;
+    }
+
+    public File[] listIndices() {
+        File dir = new File(rvcDir, "assets/indices");
+        File[] fs = dir.listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".index"));
+        return fs == null ? new File[0] : fs;
+    }
+
+    /** Imports .pth / .index / .ckpt / .yaml or .zip containing them into official RVC folders. */
+    public String importUri(Uri uri, String fallbackName) throws Exception {
+        String name = fallbackName;
+        if (name == null || name.isEmpty()) name = queryDisplayName(uri);
+        name = safeName(name);
+        String lower = name.toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder();
+        if (lower.endsWith(".zip")) {
+            try (InputStream raw = getContentResolver().openInputStream(uri); ZipInputStream z = new ZipInputStream(raw)) {
+                ZipEntry e; int count = 0;
+                while ((e = z.getNextEntry()) != null) {
+                    if (e.isDirectory()) continue;
+                    String base = new File(e.getName()).getName();
+                    String bl = base.toLowerCase(Locale.ROOT);
+                    File destDir = null;
+                    if (bl.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
+                    else if (bl.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
+                    else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
+                    if (destDir != null) {
+                        destDir.mkdirs();
+                        File outF = new File(destDir, safeName(base));
+                        copyToFile(z, outF);
+                        count++;
+                    }
+                }
+                sb.append("从压缩包导入 ").append(count).append(" 个模型/索引/权重文件");
+            }
+        } else {
+            File destDir;
+            if (lower.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
+            else if (lower.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
+            else if (lower.endsWith(".ckpt") || lower.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
+            else throw new IOException("仅支持导入 .pth、.index、.ckpt、.yaml 或包含它们的 .zip");
+            destDir.mkdirs();
+            File outF = new File(destDir, name);
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("无法读取所选文件");
+                copyToFile(in, outF);
+            }
+            sb.append("已导入：").append(outF.getName()).append("（").append(outF.length() / 1048576).append(" MB）");
+        }
+        log(sb.toString());
+        notifyChanged();
+        return sb.toString();
+    }
+
+    public String queryDisplayName(Uri uri) {
+        try (android.database.Cursor c = getContentResolver().query(uri, new String[]{"_display_name"}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getString(0);
+        } catch (Throwable ignored) {}
+        String last = uri.getLastPathSegment();
+        return last != null ? last : "model.pth";
+    }
+
+    private static String safeName(String n) {
+        String base = new File(n == null ? "file" : n).getName();
+        return base.replaceAll("[\\r\\n/\\\\]", "_");
+    }
+
+    private void copyToFile(InputStream in, File outF) throws IOException {
+        try (OutputStream out = new FileOutputStream(outF)) { copyStream(in, out); }
+    }
+
+    private static void copyStream(InputStream in, OutputStream out) throws IOException {
+        byte[] b = new byte[128 * 1024];
+        int n;
+        while ((n = in.read(b)) > 0) out.write(b, 0, n);
+        out.flush();
+    }
+
+    private String readSmallText(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] b = new byte[(int) Math.min(4096, f.length())];
+            int n = in.read(b);
+            return n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8).trim() : "";
+        }
+    }
+
+    private void writeSmallText(File f, String s) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(f)) { out.write(s.getBytes(StandardCharsets.UTF_8)); }
+    }
+
+    public int defaultThreads() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        return Math.max(4, Math.min(12, cores));
+    }
+
+    /** Copies bundled Python pipeline scripts from APK assets into rootfs so thin updates refresh scripts too. */
+    public void syncRuntimeScripts() {
+        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py"};
+        File dir = new File(rootfs, "opt/rvc/scripts");
+        dir.mkdirs();
+        byte[] buf = new byte[16384];
+        for (String n : names) {
+            try (InputStream in = getAssets().open("runtime/" + n); OutputStream out = new FileOutputStream(new File(dir, n))) {
+                int k;
+                while ((k = in.read(buf)) > 0) out.write(buf, 0, k);
+                new File(dir, n).setExecutable(true, false);
+            } catch (Throwable ignored) {}
+        }
+        // One-time migration at v1.0.10: speed/FTZ/diag hooks are now built-in; discard old speed1 overlay
+        // so it cannot overwrite segment preview + resume scripts.
+        if (getPrefs().getInt("scriptSyncVer", 0) < 10) {
+            deleteQuietly(new File(getFilesDir(), "patch_overlay/opt/rvc/scripts"));
+            getPrefs().edit().putInt("scriptSyncVer", 10).apply();
+        }
+        applyScriptOverlay(new File(getFilesDir(), "patch_overlay/opt/rvc/scripts"), dir);
+        // Keep official pipeline.py synced with configurable low_vram segment duration (reads RVC_LOW_VRAM_SEG_SEC).
+        if (hasAsset("runtime/pipeline.py")) {
+            try {
+                File pt = new File(rootfs, "opt/rvc/RVC/infer/vc/pipeline.py");
+                File ptmp = new File(pt.getParentFile(), "pipeline.patchpart");
+                try (InputStream in = getAssets().open("runtime/pipeline.py"); OutputStream out = new FileOutputStream(ptmp)) {
+                    int k;
+                    while ((k = in.read(buf)) > 0) out.write(buf, 0, k);
+                }
+                Files.move(ptmp.toPath(), pt.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                File pyc = new File(pt.getParentFile(), "__pycache__/pipeline.cpython-312.pyc");
+                if (pyc.exists()) pyc.delete();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void deleteQuietly(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) { File[] ks = f.listFiles(); if (ks != null) for (File k : ks) deleteQuietly(k); }
+        f.delete();
+    }
+
+    private void applyScriptOverlay(File from, File to) {
+        if (from == null || !from.exists()) return;
+        if (from.isDirectory()) {
+            to.mkdirs();
+            File[] kids = from.listFiles();
+            if (kids != null) for (File k : kids) applyScriptOverlay(k, new File(to, k.getName()));
+            return;
+        }
+        try (InputStream in = new java.io.FileInputStream(from); OutputStream out = new FileOutputStream(to)) {
+            byte[] b = new byte[16384]; int k;
+            while ((k = in.read(b)) > 0) out.write(b, 0, k);
+            to.setExecutable(true, false);
+        } catch (Throwable ignored) {}
+    }
+
+    private SharedPreferences getPrefs() { return getSharedPreferences("rvc_prefs", Context.MODE_PRIVATE); }
+
+    private boolean hasAsset(String path) {
+        try (InputStream in = getAssets().open(path)) { return true; }
+        catch (Exception e) { return false; }
+    }
+
+    /** Applies a signed-by-hash zip patch produced by build_patch.py to guest rootfs opt/rvc/... files. */
+    public String applyPatchZip(Uri uri) throws Exception {
+        java.util.Map<String, org.json.JSONObject> meta = new HashMap<>();
+        String version = "未知";
+        try (ZipInputStream z = new ZipInputStream(getContentResolver().openInputStream(uri))) {
+            ZipEntry e;
+            while ((e = z.getNextEntry()) != null) {
+                if ("manifest.json".equals(e.getName())) {
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    byte[] b = new byte[8192]; int n;
+                    while ((n = z.read(b)) > 0) bos.write(b, 0, n);
+                    org.json.JSONObject root = new org.json.JSONObject(bos.toString("UTF-8"));
+                    version = root.optString("version", "未知");
+                    org.json.JSONArray arr = root.getJSONArray("files");
+                    for (int i = 0; i < arr.length(); i++) {
+                        org.json.JSONObject item = arr.getJSONObject(i);
+                        meta.put(item.getString("arc"), item);
+                    }
+                    break;
+                }
+            }
+        }
+        if (meta.isEmpty()) throw new IOException("补丁包缺少 manifest.json 或格式不正确");
+        int applied = 0;
+        java.util.List<String> notes = new ArrayList<>();
+        try (ZipInputStream z = new ZipInputStream(getContentResolver().openInputStream(uri))) {
+            ZipEntry e;
+            byte[] buf = new byte[65536];
+            while ((e = z.getNextEntry()) != null) {
+                org.json.JSONObject item = meta.get(e.getName());
+                if (item == null) continue;
+                String rel = item.getString("path");
+                boolean allowed = (rel.startsWith("opt/rvc/") || rel.startsWith("opt/conda/envs/rvc/lib/python3.12/site-packages/")) && !rel.contains("..");
+                if (!allowed) {
+                    throw new IOException("补丁包含不允许的路径（允许 opt/rvc/ 和 Python site-packages/）：" + rel);
+                }
+                File target = new File(rootfs, rel);
+                if (!target.getCanonicalPath().startsWith(rootfs.getCanonicalPath() + File.separator)) {
+                    throw new IOException("补丁路径越界：" + rel);
+                }
+                target.getParentFile().mkdirs();
+                File part = new File(target.getParentFile(), target.getName() + ".patchpart");
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                long written = 0;
+                try (OutputStream out = new FileOutputStream(part)) {
+                    int n;
+                    while ((n = z.read(buf)) > 0) { out.write(buf, 0, n); md.update(buf, 0, n); written += n; }
+                    out.flush();
+                }
+                StringBuilder hex = new StringBuilder();
+                for (byte b : md.digest()) hex.append(String.format(Locale.US, "%02x", b));
+                String expectSha = item.getString("sha256");
+                if (!expectSha.equals(hex.toString()) || written != item.getLong("size")) {
+                    part.delete();
+                    throw new IOException("补丁文件校验失败（SHA-256/大小不符）：" + rel);
+                }
+                if (target.exists()) target.delete();
+                Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                chmodQuietly(target, 0755);
+                if (rel.endsWith(".py")) {
+                    String base = target.getName().substring(0, target.getName().length() - 3);
+                    File pyc = new File(new File(target.getParentFile(), "__pycache__"), base + ".cpython-312.pyc");
+                    if (pyc.exists()) pyc.delete();
+                }
+                if (rel.startsWith("opt/rvc/scripts/")) {
+                    File ov = new File(getFilesDir(), "patch_overlay/" + rel);
+                    ov.getParentFile().mkdirs();
+                    Files.copy(target.toPath(), ov.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+                notes.add(rel);
+                applied++;
+            }
+        }
+        String summary = "增量补丁 v" + version + " 应用成功：" + applied + " 个文件已更新并校验 SHA-256。\n" + String.join("\n", notes);
+        log(summary);
+        notifyChanged();
+        return summary;
+    }
+
+    private static class CountingInput extends FilterInputStream {
+        long bytes = 0;
+        CountingInput(InputStream in) { super(in); }
+        @Override public int read() throws IOException { int r = super.read(); if (r >= 0) bytes++; return r; }
+        @Override public int read(byte[] b, int off, int len) throws IOException { int n = super.read(b, off, len); if (n > 0) bytes += n; return n; }
+    }
+}

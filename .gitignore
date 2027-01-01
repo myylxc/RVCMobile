@@ -1,0 +1,40 @@
+# ---- Secrets & signing (never commit private keys) ----
+*.keystore
+*.pk8
+*.jks
+*.jks
+keystore/
+keystore.properties
+local.properties
+
+# ---- Build outputs & large offline bundles (distributed via GitHub Releases) ----
+build/
+dist/
+*.apk
+*.apks
+*.aab
+*.tar.xz
+*.tar.gz
+*.tar.bz2
+*.zip
+!prebuilt/**/*.zip
+
+# ---- Python / tools caches ----
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# ---- IDE & OS files ----
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---- Logs & temp files ----
+*.log
+*.tmp
+*.part
+*.sha256
