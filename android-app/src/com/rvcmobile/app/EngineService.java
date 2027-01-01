@@ -1025,6 +1025,11 @@ public class EngineService extends Service {
                 String format = String.valueOf(params.getOrDefault("format", "wav"));
                 String synthBackend = String.valueOf(params.getOrDefault("synthBackend", "pytorch"));
                 if (synthBackend == null || "null".equals(synthBackend) || synthBackend.isEmpty()) synthBackend = "pytorch";
+                boolean bucketPad = Boolean.TRUE.equals(params.get("bucketPad"));
+                boolean hubertOnnx = Boolean.TRUE.equals(params.get("hubertOnnx"));
+                String hubertOnnxBackend = String.valueOf(params.getOrDefault("hubertOnnxBackend", "cpu"));
+                if (!"nnapi".equals(hubertOnnxBackend)) hubertOnnxBackend = "cpu";
+                String hubOnnxVersionPref = String.valueOf(params.getOrDefault("hubertOnnxVersion", "auto"));
                 // Persist job metadata so unfinished tasks can be resumed even after process kill or App restart.
                 try {
                     JSONObject m = new JSONObject();
@@ -1076,6 +1081,34 @@ public class EngineService extends Service {
                     }
                 }
 
+                String hubOnnxGuest = "", hubOnnxHost = "", hubVer = "v2";
+                if (bucketPad) {
+                    if (!"pytorch".equals(synthBackend)) log("[加速开关] ONNX 声码器定长桶补齐：开启");
+                    else log("[加速开关] ONNX 定长桶补齐已开启，但当前声码器为 PyTorch（不作用于 PyTorch，切到 ONNX 声码器时生效）");
+                }
+                if (hubertOnnx) {
+                    if ("v1".equals(hubOnnxVersionPref)) hubVer = "v1";
+                    else if ("v2".equals(hubOnnxVersionPref)) hubVer = "v2";
+                    else {
+                        JSONObject synMeta = readJsonFile(new File(onnxFileForPthName(model).getAbsolutePath() + ".json"));
+                        hubVer = (synMeta != null && synMeta.optInt("feat_dim", 768) == 256) ? "v1" : "v2";
+                    }
+                    log("[加速开关] HuBERT ONNX 特征提取：开启（版本 " + hubVer + "，桥后端 " + hubertOnnxBackend + "）；正在检查/导出 HuBERT ONNX（哈希一致秒过）…");
+                    File hubF = ensureHubertOnnxModel(hubVer);
+                    hubOnnxGuest = "/mnt/rvc/onnx_models/" + hubF.getName();
+                    hubOnnxHost = hubF.getAbsolutePath();
+                    if (hostOrtPort <= 0) {
+                        OrtBridge br = getOrtBridge();
+                        if (!br.isEngineInstalled()) {
+                            log("宿主加速引擎 v2 尚未安装，正在自动下载（约 14.1MB）供 HuBERT ONNX 使用…");
+                            br.downloadAndInstallEngine();
+                        }
+                        br.startServer();
+                        hostOrtPort = br.getPort();
+                        hostOrtToken = br.getToken();
+                    }
+                }
+
                 List<String> guest = new ArrayList<>();
                 guest.add("/opt/conda/envs/rvc/bin/python"); guest.add("-u"); guest.add("/opt/rvc/scripts/cover_pipeline.py");
                 guest.add("--input"); guest.add("/mnt/rvc/inputs/" + inName);
@@ -1102,6 +1135,17 @@ public class EngineService extends Service {
                 ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
                 pb.environment().putAll(prootOuterEnv());
                 pb.environment().put("RVC_HOST_SHARED_DIR", sharedDir.getAbsolutePath());
+                pb.environment().put("RVC_ONNX_BUCKET_PAD", bucketPad ? "1" : "0");
+                if (hostOrtPort > 0) {
+                    pb.environment().put("RVC_HOST_ORT_PORT", String.valueOf(hostOrtPort));
+                    pb.environment().put("RVC_HOST_ORT_TOKEN", hostOrtToken);
+                }
+                if (hubertOnnx && hubOnnxGuest.length() > 0) {
+                    pb.environment().put("RVC_HUBERT_ONNX_GUEST", hubOnnxGuest);
+                    pb.environment().put("RVC_HUBERT_ONNX_HOST", hubOnnxHost);
+                    pb.environment().put("RVC_HUBERT_ONNX_VERSION", hubVer);
+                    pb.environment().put("RVC_HUBERT_ONNX_BACKEND", hubertOnnxBackend);
+                }
                 pb.redirectErrorStream(true);
                 Process p = pb.start();
                 taskProcess = p;
@@ -1378,7 +1422,7 @@ public class EngineService extends Service {
 
     /** Copies bundled Python pipeline scripts from APK assets into rootfs so thin updates refresh scripts too. */
     public void syncRuntimeScripts() {
-        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py"};
+        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py", "export_hubert_onnx.py", "training_runner.py"};
         File dir = new File(rootfs, "opt/rvc/scripts");
         dir.mkdirs();
         byte[] buf = new byte[16384];
@@ -1524,6 +1568,254 @@ public class EngineService extends Service {
         } finally {
             onnxExportProcess = null;
         }
+    }
+
+    /** Exports HuBERT v1/v2 ONNX via proot script (script checks hash sidecar and skips if unchanged). */
+    public File ensureHubertOnnxModel(String version) throws Exception {
+        String ver = "v1".equals(version) ? "v1" : "v2";
+        syncRuntimeScripts();
+        File outHost = new File(getOnnxModelsDir(), "hubert_" + ver + ".onnx");
+        List<String> guest = new ArrayList<>();
+        guest.add("/opt/conda/envs/rvc/bin/python"); guest.add("-u");
+        guest.add("/opt/rvc/scripts/export_hubert_onnx.py");
+        guest.add("--version"); guest.add(ver);
+        guest.add("--out"); guest.add("/mnt/rvc/onnx_models/hubert_" + ver + ".onnx");
+        ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
+        pb.environment().putAll(prootOuterEnv());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        onnxExportProcess = p;
+        try {
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            String line;
+            while ((line = br.readLine()) != null) log(line);
+            int code = p.waitFor();
+            if (code != 0 || !outHost.isFile()) throw new IOException("HuBERT ONNX 导出失败（退出码 " + code + "）");
+            return outHost;
+        } finally {
+            onnxExportProcess = null;
+        }
+    }
+
+    // --- Official full-feature model training orchestration ---
+    public volatile String trainStageText = "";
+    public volatile String trainProgressText = "";
+    public volatile String trainLossText = "";
+    public volatile long trainStartMs = 0;
+
+    public static String cleanExpName(String s) {
+        if (s == null) return "exp1";
+        String c = s.trim().replaceAll("[^A-Za-z0-9_.\u4e00-\u9fff-]", "");
+        if (c.isEmpty() || ".".equals(c) || "..".equals(c)) c = "exp1";
+        if (c.length() > 48) c = c.substring(0, 48);
+        return c;
+    }
+
+    public File getTrainingInputsDir(String expName) {
+        return new File(sharedDir, "training_inputs/" + cleanExpName(expName));
+    }
+
+    private static boolean isTrainAudioName(String n) {
+        String l = n.toLowerCase(Locale.ROOT);
+        return l.endsWith(".wav") || l.endsWith(".mp3") || l.endsWith(".flac") || l.endsWith(".ogg")
+            || l.endsWith(".m4a") || l.endsWith(".aac") || l.endsWith(".opus");
+    }
+
+    private static File uniqueChild(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) return f;
+        String base = name, ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
+        int i = 2;
+        while (f.exists()) { f = new File(dir, base + "_" + (i++) + ext); }
+        return f;
+    }
+
+    public String importTrainingUris(List<Uri> uris, String expName) throws Exception {
+        File dir = getTrainingInputsDir(expName);
+        dir.mkdirs();
+        int added = 0;
+        for (Uri u : uris) {
+            if (u == null) continue;
+            String disp = safeName(queryDisplayName(u));
+            String lower = disp.toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".zip")) {
+                int inZip = 0;
+                try (InputStream raw = getContentResolver().openInputStream(u); ZipInputStream z = new ZipInputStream(raw)) {
+                    if (raw == null) throw new IOException("无法读取所选 ZIP 文件");
+                    ZipEntry e;
+                    while ((e = z.getNextEntry()) != null) {
+                        if (e.isDirectory()) continue;
+                        String entryName = e.getName();
+                        if (entryName.startsWith("__MACOSX/") || entryName.contains("/__MACOSX/")) continue;
+                        String base = safeName(new File(entryName.replace('\\', '/')).getName());
+                        if (base.startsWith(".") || !isTrainAudioName(base)) continue;
+                        File dst = uniqueChild(dir, base);
+                        try (OutputStream out = new FileOutputStream(dst)) { copyStream(z, out); }
+                        inZip++; added++;
+                    }
+                }
+                log("训练素材 ZIP「" + disp + "」内提取了 " + inZip + " 个音频文件");
+            } else if (isTrainAudioName(lower)) {
+                File dst = uniqueChild(dir, disp);
+                try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(dst)) {
+                    if (in == null) throw new IOException("无法读取音频：" + disp);
+                    copyStream(in, out);
+                }
+                added++;
+            } else {
+                log("跳过非音频文件（仅支持 wav/mp3/flac/ogg/m4a/aac/opus 或含它们的 zip）：" + disp);
+            }
+        }
+        String msg = "本次新增 " + added + " 个训练音频到「" + cleanExpName(expName) + "」素材目录。\n" + describeTrainingInputs(expName);
+        log(msg.replace("\n", " "));
+        notifyChanged();
+        return msg;
+    }
+
+    public String clearTrainingInputs(String expName) {
+        File dir = getTrainingInputsDir(expName);
+        if (dir.exists()) deleteTreeQuietly(dir);
+        dir.mkdirs();
+        log("已清空实验「" + cleanExpName(expName) + "」的已导入训练素材（不影响 logs 下已切片的预处理与特征数据）");
+        notifyChanged();
+        return "已清空训练素材目录";
+    }
+
+    public String describeTrainingInputs(String expName) {
+        File dir = getTrainingInputsDir(expName);
+        File[] fs = dir.listFiles((d, n) -> isTrainAudioName(n));
+        if (fs == null || fs.length == 0) return "当前已选训练素材：0 个文件";
+        long bytes = 0;
+        StringBuilder sb = new StringBuilder();
+        sb.append("当前已选训练素材：").append(fs.length).append(" 个音频文件（");
+        for (File f : fs) bytes += f.length();
+        sb.append(String.format(Locale.CHINA, "%.1f MB）", bytes / 1048576.0));
+        for (int i = 0; i < Math.min(fs.length, 10); i++) sb.append("\n• ").append(fs[i].getName());
+        if (fs.length > 10) sb.append("\n… 其余 ").append(fs.length - 10).append(" 个略");
+        return sb.toString();
+    }
+
+    public List<String> listTrainingExperiments() {
+        File logs = new File(rvcDir, "logs");
+        File[] dirs = logs.listFiles((d, n) -> d.isDirectory() && !n.endsWith("_norm_src") && !n.equals("mute")
+            && (new File(d, "config.json").isFile() || new File(d, "filelist.txt").isFile() || new File(d, "0_gt_wavs").isDirectory()));
+        List<String> out = new ArrayList<>();
+        if (dirs != null) {
+            java.util.Arrays.sort(dirs, (a, b) -> a.getName().compareTo(b.getName()));
+            for (File d : dirs) out.add(d.getName());
+        }
+        return out;
+    }
+
+    public String describeExperiment(String expName) {
+        String clean = cleanExpName(expName);
+        File d = new File(rvcDir, "logs/" + clean);
+        if (!d.isDirectory()) return "本地 logs 下暂无实验「" + clean + "」";
+        File[] wavs = new File(d, "0_gt_wavs").listFiles((x, n) -> n.toLowerCase(Locale.ROOT).endsWith(".wav"));
+        int nWav = wavs == null ? 0 : wavs.length;
+        int nFea = 0;
+        for (String sub : new String[]{"3_feature768", "3_feature256"}) {
+            File[] fs = new File(d, sub).listFiles((x, n) -> n.endsWith(".npy") && !n.startsWith("mute"));
+            if (fs != null && fs.length > nFea) nFea = fs.length;
+        }
+        File[] gs = d.listFiles((x, n) -> n.startsWith("G_") && n.endsWith(".pth"));
+        StringBuilder sb = new StringBuilder();
+        sb.append("实验 logs/").append(clean).append("：切片 ").append(nWav).append(" 个，HuBERT 特征 ").append(nFea).append(" 个，G 训练检查点 ")
+          .append(gs == null ? 0 : gs.length).append(" 个");
+        File bestG = null;
+        if (gs != null && gs.length > 0) {
+            bestG = gs[0];
+            for (File g : gs) if (g.lastModified() > bestG.lastModified()) bestG = g;
+            sb.append("（最新 ").append(bestG.getName()).append("）");
+        }
+        File f0cand = new File(d, "filelist.txt");
+        sb.append(f0cand.isFile() ? "\nfilelist.txt：已生成" : "\nfilelist.txt：尚未生成（执行训练时会自动生成）");
+        File[] wOut = new File(rvcDir, "assets/weights").listFiles((x, n) -> n.startsWith(clean) && n.endsWith(".pth"));
+        if (wOut != null && wOut.length > 0) {
+            sb.append("\n推理权重：");
+            for (int i = 0; i < Math.min(wOut.length, 5); i++) sb.append(i == 0 ? "" : "、").append(wOut[i].getName());
+        }
+        return sb.toString();
+    }
+
+    public void startTraining(final Map<String, Object> params) {
+        synchronized (taskLock) {
+            if (busy) { log("已有任务在运行：" + busyLabel); return; }
+            busy = true; busyLabel = "官方模型训练";
+            taskCancel = false;
+        }
+        trainStageText = "准备训练环境…";
+        trainProgressText = "";
+        trainLossText = "";
+        trainStartMs = System.currentTimeMillis();
+        acquireWake();
+        notifyChanged();
+        taskExecutor.execute(() -> {
+            try {
+                if (!areBundlesExtracted()) throw new IOException("请先完成离线环境初始化");
+                syncRuntimeScripts();
+                String expName = cleanExpName(String.valueOf(params.get("expName")));
+                int pFlag = ((Number) params.getOrDefault("stagePreprocess", 1)).intValue();
+                if (webUiRunning) {
+                    log("训练需要较多运行内存，已自动暂停完整 WebUI（训练完成后可手动重新启动）。");
+                    stopWebUi();
+                    Thread.sleep(1500);
+                }
+                List<String> guest = new ArrayList<>();
+                guest.add("/opt/conda/envs/rvc/bin/python"); guest.add("-u"); guest.add("/opt/rvc/scripts/training_runner.py");
+                guest.add("--exp-name"); guest.add(expName);
+                guest.add("--input-dir"); guest.add("/mnt/rvc/training_inputs/" + expName);
+                String[] strKeys = {"sr", "version", "pretrainG", "pretrainD"};
+                String[] dstFlags = {"--sr", "--version", "--pretrain-g", "--pretrain-d"};
+                String[] defVals = {"40k", "v2", "auto", "auto"};
+                for (int i = 0; i < strKeys.length; i++) {
+                    guest.add(dstFlags[i]); guest.add(String.valueOf(params.getOrDefault(strKeys[i], defVals[i])));
+                }
+                String[] intKeys = {"spkId", "batchSize", "totalEpoch", "saveEpoch", "ifLatest", "saveEveryWeights", "ifF0",
+                    "workers", "indexWorkers", "forceFeatures", "stagePreprocess", "stageF0", "stageHubert", "stageTrain", "stageIndex"};
+                String[] intFlags = {"--spk-id", "--batch-size", "--total-epoch", "--save-epoch", "--if-latest", "--save-every-weights", "--if-f0",
+                    "--workers", "--index-workers", "--force-features", "--stage-preprocess", "--stage-f0", "--stage-hubert", "--stage-train", "--stage-index"};
+                int[] intDefs = {0, 4, 100, 10, 1, 1, 1, 2, 4, 0, 1, 1, 1, 1, 1};
+                for (int i = 0; i < intKeys.length; i++) {
+                    guest.add(intFlags[i]); guest.add(String.valueOf(((Number) params.getOrDefault(intKeys[i], intDefs[i])).intValue()));
+                }
+                guest.add("--seconds"); guest.add(String.valueOf(params.getOrDefault("seconds", 3.7f)));
+                guest.add("--threads"); guest.add(String.valueOf(getPrefs().getInt("threads", defaultThreads())));
+
+                ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
+                pb.environment().putAll(prootOuterEnv());
+                pb.environment().put("CUDA_VISIBLE_DEVICES", "");
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                taskProcess = p;
+                BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    log(line);
+                    if (line.contains("[TRAIN-STAGE]")) trainStageText = line.substring(line.indexOf("[TRAIN-STAGE]")).replace("[TRAIN-STAGE] ", "").trim();
+                    else if (line.contains("[TRAIN-PROGRESS]")) trainProgressText = line.substring(line.indexOf("[TRAIN-PROGRESS]")).replace("[TRAIN-PROGRESS] ", "").trim();
+                    else if (line.contains("[TRAIN-LOSS]")) trainLossText = line.substring(line.indexOf("[TRAIN-LOSS]")).replace("[TRAIN-LOSS] ", "").trim();
+                }
+                int code = p.waitFor();
+                if (taskCancel) {
+                    log("训练已停止/中断：已提取的切片特征与已保存的官方 G/D 检查点全部保留。下次以相同实验名执行「直接训练 / 断点续训」即可继续。");
+                } else if (code != 0) {
+                    throw new IOException("官方训练编排退出码 " + code + "，请查看上方官方日志；已保存的检查点与特征均已保留，可直接续训。");
+                } else {
+                    log("官方训练任务完成，训练出的音色权重已就绪（到「模型」页可查看，到「AI翻唱」页可直接选用）。");
+                }
+            } catch (Throwable t) {
+                if (taskCancel) log("训练已取消（断点已保留）");
+                else { log("训练结束（异常）：" + t.getMessage()); trainStageText = "异常结束：" + t.getMessage(); }
+            } finally {
+                taskProcess = null;
+                busy = false; busyLabel = "";
+                releaseWake();
+                notifyChanged();
+            }
+        });
     }
 
     SharedPreferences getPrefs() { return getSharedPreferences("rvc_prefs", Context.MODE_PRIVATE); }

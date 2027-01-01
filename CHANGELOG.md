@@ -1,3 +1,19 @@
+## v1.0.16（versionCode 17，2027-01-02）—— 官方全功能模型训练（原生训练页）+ 两项独立加速优化开关
+
+- **新增第 7 页签「训练」：官方全功能版训练（非简化步数展示版）**
+  - 直接调用离线 rootfs 内官方原版模块，与官方 WebUI 完全同源：① `train.preprocess`（切片切分，支持自定义切片秒数/并行 workers/32k/40k/48k）→ ② `train.dataset.extract_f0`（官方 AstraF0 音高）→ ③ `train.dataset.extract_hubert_feature`（官方 HuBERT 特征，v1 256 维 / v2 768 维）→ ④ `train.train`（官方完整 G+D 对抗训练、优化器与学习率状态恢复）→ ⑤ `train_index`（官方 FAISS IVF 特征索引）。
+  - 支持**一键全流程**与**官方分步执行**（只切片 / 只提特征 / 只训练续训 / 训练+索引 / 只训索引）。所有官方核心参数均开放可编辑：实验名、版本、采样率、if_f0（NSF 或非 F0 三列 filelist）、batch_size、total_epoch、save_every_epoch、if_save_latest、if_save_every_weights、spk_id、预训练底模（自动匹配离线 `assets/pretrained{,_v2}` 全套 G/D/f0G/f0D 底模、从零训练或自定义 guest 路径）、切分秒数、并行数、强制重提特征开关。参数自动持久化。
+  - **断点续训**：官方 `train.py` 内建 `latest_checkpoint_pair` 自动配对最新 G/D 检查点（含 `G_2333333` 固定最新检查点）；「④ 直接训练 / 断点续训」跳过切片与特征提取直接接续上次进度。中途停止（「停止当前训练」按钮）保留全部已提取特征与已保存检查点。
+  - 训练素材支持多选导入 `wav/mp3/flac/ogg/m4a/aac/opus` 或一键导入 **数据集 ZIP**（自动解压包内音频），执行切片前统一经 `ffmpeg` 转为目标采样率 16-bit 单声道 WAV，避免压缩格式解码差异。
+  - 已有实验自动扫描 `logs/` 列表与详情（切片数、特征数、最新 G 检查点、已导出推理权重），一键填入实验名续训。实时状态卡片显示当前阶段、epoch、百分比、global_step、loss_disc/loss_gen/loss_mel/loss_kl 与训练用时，同时完整转发官方 stdout/stderr 并写入 `logs/<exp>/*_cli.log`（与官方 WebUI 日志互通）。
+  - 训练产出的推理小权重直接保存到 `assets/weights/`，立即可在「模型」页与「AI翻唱」音色下拉框选用；索引以硬链接/真实文件落盘到 `assets/indices/`（规避 proot 绝对符号链接在 Android 宿主侧失效问题）。
+  - 训练启动时若 WebUI 正在运行会自动暂停 WebUI 释放内存（与翻唱一致），并接入现有任务互斥、WakeLock 与进程树取消机制。
+- **AI翻唱新增两项独立性能优化开关（默认关闭，防负优化，参数与分段缓存哈希完全隔离）**：
+  - **开关① ONNX 定长桶补齐（`onnxBucketPad`）**：声码器 ONNX 输入帧数向上补齐到 200 帧（2.0 秒）整数倍桶，减少 NNAPI 因每段帧数不同反复重编译计算图；合成后裁回原长。已在桌面端用官方 40k/48k 卷积结构小模型做波形对齐验证：输出样本数精确等于原帧数×upp，去掉段尾 20ms 重叠裁剪区后波形相对 L2 误差约 4.9e-5（差异仅落在官方原本就会丢弃的段尾重叠区）。
+  - **开关② HuBERT 特征提取改用宿主 ONNX（`hubertOnnx`）**：原在 proot PyTorch CPU 上逐段运行的 HuBERT 特征提取改为通过带 token 鉴权的宿主 ORT 桥执行（可选宿主 CPU 后端默认 / 宿主 NNAPI 后端实验），避免 proot 内 CPU 特征提取开销。支持「自动匹配模型版本（按声码器 sidecar `feat_dim` 判 v1/v2）/ v1 / v2」选择；首次开启由新增 `runtime/export_hubert_onnx.py` 自动导出约 360MB 动态长度 ONNX（基于权重 SHA-256 sidecar 缓存，哈希一致秒过）并用 ORT 自检。若 HuBERT ONNX 推理异常会**自动回退官方 PyTorch HuBERT** 并在日志明确说明，后续分段不再重复失败。VM 桌面端实测导出+自检约 11 秒，最大绝对误差 `2.15e-5`（浮点级）。
+- 新增运行时脚本 `export_hubert_onnx.py`、`training_runner.py` 已加入 `syncRuntimeScripts` 自动部署列表，老用户覆盖安装 APK 后自动同步到设备 proot，无需重解离线分卷。
+- 诚实说明：VM 已完成 Python 语法/单元测试（filelist 与 config 生成规则、HuBERT 导出与数值自检、桶补齐长度对齐）以及 APK DEX/资产逐字节与双证书核验；原生训练页与两个开关尚未在 Android 真机逐项点击测试。纯 CPU 训练很慢（含反向传播），建议先小数据集小轮数试跑；官方「完整WebUI」页的训练面板也可作为进阶（多说话人 manifest）补充入口。
+
 
 ## v1.0.15（2027-01-02）—— 修复 NNAPI 未编译报错 + 宿主桥 CPU/线程与误报优化
 - 修复 `onnx_nnapi` 报 `This binary was not compiled with NNAPI support`：官方 `onnxruntime-android-qnn` 原生库未编译 NNAPI，而 `onnxruntime-android` 标准版含 NNAPI 但缺 QNN 静态库。加速引擎升级为 **v2 双原生库包**（根目录标准版供 NNAPI/CPU，子目录 `qnn/` 供 QNN），在宿主用两个独立 `DexClassLoader` 命名空间分别加载，规避同名 SONAME 冲突。已装旧版 v1 引擎在翻唱选加速后端时会**自动下载升级 v2**，也可在模型页手动一键升级。

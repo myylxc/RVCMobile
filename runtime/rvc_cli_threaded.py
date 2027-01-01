@@ -123,6 +123,7 @@ def main():
                     host_port=int(os.environ.get("RVC_HOST_ORT_PORT", "0") or 0),
                     host_token=os.environ.get("RVC_HOST_ORT_TOKEN", ""),
                     log=lambda m: print(m, flush=True),
+                    bucket_pad=(os.environ.get("RVC_ONNX_BUCKET_PAD", "0") == "1"),
                 )
                 _proxy_holder["runner"] = runner
                 _proxy_holder["net"] = _OnnxNetGAdapter(runner)
@@ -153,6 +154,10 @@ def main():
                     ir_k = str(round(float(args[9]), 4)) if len(args) > 9 and args[9] is not None else "0"
                     pr_k = str(round(float(args[11]), 4)) if len(args) > 11 and args[11] is not None else "0"
                     bk_tag = "".join(ch for ch in _synth_backend if ch.isalnum()) or "pytorch"
+                    if os.environ.get("RVC_ONNX_BUCKET_PAD", "0") == "1":
+                        bk_tag += "bp"
+                    if os.environ.get("RVC_HUBERT_ONNX_GUEST", "").strip():
+                        bk_tag += "hb"
                     cd = Path(_cache_dir)
                     cd.mkdir(parents=True, exist_ok=True)
                     cache_path = cd / f"{n_seg:04d}_{bk_tag}_{key}_{p_k}_{pf_k}_{idx_k}_{ir_k}_{pr_k}.npy"
@@ -223,6 +228,48 @@ def main():
                     print(f"[分段试听] 片段导出失败（不影响整首推理）：{_pe}", flush=True)
             return r
         Pipeline.vc = _wrapped_vc
+
+        # Optional HuBERT ONNX acceleration switch (independent from vocoder backend).
+        _hub_guest = os.environ.get("RVC_HUBERT_ONNX_GUEST", "").strip()
+        if _hub_guest:
+            try:
+                import sys as _sys
+                if "/opt/rvc/scripts" not in _sys.path:
+                    _sys.path.insert(0, "/opt/rvc/scripts")
+                import infer.vc.pipeline as _pipe_mod
+                import infer.hubert as _hub_mod
+                from onnx_synth_common import HubertOnnxRunner
+                _orig_hub_extract = _pipe_mod.extract_hubert_features
+                _hub_holder = {"runner": None, "disabled": False}
+                _hub_ver = os.environ.get("RVC_HUBERT_ONNX_VERSION", "v2").strip() or "v2"
+                _hub_backend = os.environ.get("RVC_HUBERT_ONNX_BACKEND", "cpu").strip() or "cpu"
+
+                def _get_hub_runner():
+                    if _hub_holder["runner"] is None:
+                        _hub_holder["runner"] = HubertOnnxRunner(
+                            host_onnx_path=os.environ.get("RVC_HUBERT_ONNX_HOST", "").strip(),
+                            guest_onnx_path=_hub_guest,
+                            version=_hub_ver, backend=_hub_backend,
+                            host_port=int(os.environ.get("RVC_HOST_ORT_PORT", "0") or 0),
+                            host_token=os.environ.get("RVC_HOST_ORT_TOKEN", ""),
+                            threads=max(1, n), log=lambda m: print(m, flush=True),
+                        )
+                    return _hub_holder["runner"]
+
+                def _wrapped_hubert_extract(model, source, version, padding_mask=None, *ha, **hk):
+                    if not _hub_holder["disabled"]:
+                        try:
+                            return _get_hub_runner().features(source)
+                        except Exception as _he:
+                            _hub_holder["disabled"] = True
+                            print(f"[加速开关] HuBERT ONNX 推理异常，已自动回退官方 PyTorch HuBERT（后续段不再重试 ONNX）：{_he}", flush=True)
+                    return _orig_hub_extract(model, source, version, padding_mask, *ha, **hk)
+
+                _pipe_mod.extract_hubert_features = _wrapped_hubert_extract
+                _hub_mod.extract_hubert_features = _wrapped_hubert_extract
+                print(f"[加速开关] HuBERT ONNX 特征提取开关已开启（版本 {_hub_ver}，桥后端 {_hub_backend}；失败自动回退 PyTorch）", flush=True)
+            except Exception as _hie:
+                print(f"[加速开关] HuBERT ONNX 初始化失败，保持官方 PyTorch HuBERT 不变：{_hie}", flush=True)
 
         _orig_run = PitchExtractor._run
         _first_done = {"v": False}

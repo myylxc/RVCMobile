@@ -39,11 +39,14 @@
     - 方案 A：RVC HuBERT + AstraF0 + ONNX 合成器实时音色变声（可选 ONNX CPU / QNN / NNAPI，延迟以真机实测 RTF 为准）。
     - 支持耳返开关、实时录音 WAV 试听与导出、`127.0.0.1` 外部 PCM16 推流端口。首次启动请授予「麦克风」权限。
 
+13. **独立加速优化开关（翻唱页，默认关闭）**：① ONNX 声码器定长桶补齐（减少 NNAPI 重编译，裁回原长）与 ② HuBERT 特征提取改走宿主 ONNX 桥（可选宿主 CPU / NNAPI，自动按权重哈希导出并自检，异常自动回退 PyTorch）。两个开关相互独立，分段缓存互不混用。
+14. **官方全功能模型训练（第 7 页签「训练」）**：原生调用官方 `train.preprocess`、AstraF0、`extract_hubert_feature`、`train.train`（完整 G+D 与优化器恢复）、`train.train_index` 五大官方模块；支持一键全流程与分步执行、所有官方核心训练参数、多音频与数据集 ZIP 导入（自动 ffmpeg 转码）、官方预训练底模自动匹配、同名实验断点续训与实时 epoch/loss 状态卡。训练出的 `.pth` 与 `.index` 直接进入翻唱可用目录。也可切到「完整WebUI」使用官方网页训练面板（多说话人 manifest 等进阶场景）。
+
 ---
 
 ## 二、下载与安装（GitHub Releases）
 
-打开本仓库 **Releases** 页下载最新版本（`v1.0.14`）附件。
+打开本仓库 **Releases** 页下载最新版本（`v1.0.16`）附件。
 
 ### 为什么 Release 里放的是 6 个 `.tar.xz` 分卷而不是单个“全量 APK”？
 

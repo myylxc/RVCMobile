@@ -310,12 +310,13 @@ def _read_str(sock):
 class HostOrtClient:
     """Talks to Android host OrtBridgeServer over 127.0.0.1 TCP."""
 
-    def __init__(self, port, token, onnx_host_path, backend="qnn", log=print):
+    def __init__(self, port, token, onnx_host_path, backend="qnn", log=print, label="声码器"):
         self.port = int(port)
         self.token = str(token)
         self.path = str(onnx_host_path)
         self.backend = str(backend)
         self.log = log
+        self.label = label
         self.sock = None
         self.last_note = None
 
@@ -369,7 +370,7 @@ class HostOrtClient:
                     cur_note = f"{used}|{note}"
                     if cur_note != self.last_note:
                         self.last_note = cur_note
-                        self.log(f"[加速后端] 本次声码器实际执行后端：{used}" + (f"（{note}）" if note else ""))
+                        self.log(f"[加速后端] 本次{self.label}实际执行后端：{used}" + (f"（{note}）" if note else ""))
                 return out
             except Exception as e:
                 self.close()
@@ -382,7 +383,7 @@ class OnnxSynthRunner:
     """Uniform synthesizer inference used by both offline rvc_cli_threaded.py and realtime mode A."""
 
     def __init__(self, onnx_path, backend="onnx_cpu", threads=8, host_port=0, host_token="",
-                 host_dir_prefix="/mnt/rvc", log=print):
+                 host_dir_prefix="/mnt/rvc", log=print, bucket_pad=False):
         if onnx_path is None or not str(onnx_path).strip():
             raise ValueError("未指定有效的 ONNX 合成器模型路径（--onnx-model 为空，请检查是否已传入已转换的 .onnx 路径）")
         self.onnx_path = str(onnx_path).strip()
@@ -403,6 +404,9 @@ class OnnxSynthRunner:
         self.ic = int(self.meta.get("inter_channels", 192))
         self.tgt_sr = int(self.meta.get("tgt_sr", 48000))
         self.sin_dim = int(self.meta.get("sin_dim", 1))
+        self.bucket_pad = bool(bucket_pad)
+        if self.bucket_pad:
+            self.log("[加速开关] ONNX 声码器定长桶补齐已开启（步长 200 帧=2.0 秒，输出裁回原长）")
         self._rng = __import__("numpy").random.default_rng(2026)
         self._noise_fn = None
         self._sess = None
@@ -438,8 +442,15 @@ class OnnxSynthRunner:
         p = phone.detach().cpu().numpy().astype(np.float32) if torch.is_tensor(phone) else np.asarray(phone, dtype=np.float32)
         if p.ndim == 2:
             p = p[None, ...]
+        T_real = int(p.shape[1])
+        pad_frames = 0
+        if self.bucket_pad and T_real > 0:
+            t_bucket = max(200, ((T_real + 199) // 200) * 200)
+            if t_bucket > T_real:
+                pad_frames = t_bucket - T_real
+                p = np.pad(p, ((0, 0), (0, pad_frames), (0, 0)), mode="constant")
         T = int(p.shape[1])
-        lengths = np.asarray([T], dtype=np.int64)
+        lengths = np.asarray([T_real], dtype=np.int64)
         if torch.is_tensor(sid):
             sid_np = sid.detach().cpu().numpy().astype(np.int64).reshape(-1)[:1]
         else:
@@ -468,6 +479,9 @@ class OnnxSynthRunner:
             if pff.ndim == 1:
                 pff = pff[None, ...]
             pff = pff[:, :T]
+            if pad_frames > 0:
+                pf = np.pad(pf, ((0, 0), (0, T - pf.shape[1])), mode="constant")
+                pff = np.pad(pff, ((0, 0), (0, T - pff.shape[1])), mode="edge")
             feeds["pitch"] = np.ascontiguousarray(pf)
             feeds["nsff0"] = np.ascontiguousarray(pff)
         with self._lock:
@@ -475,7 +489,49 @@ class OnnxSynthRunner:
                 out = self._sess.run(None, feeds)[0]
             else:
                 out = self._client.run(feeds).reshape(1, 1, -1)
+        if pad_frames > 0 and T_real > 0:
+            keep = int(T_real * (self.tgt_sr // 100))
+            out = np.asarray(out)[..., :keep]
         # Return torch tensor shaped [1, 1, S] matching net_g.infer(...)[0]
         if torch.is_tensor(phone):
             return torch.from_numpy(np.asarray(out, dtype=np.float32).reshape(1, 1, -1)).to(device=phone.device)
         return torch.from_numpy(np.asarray(out, dtype=np.float32).reshape(1, 1, -1))
+
+
+class HubertOnnxRunner:
+    """HuBERT feature extractor via host ORT bridge (or local ORT fallback).
+    Input: float32 waveform [1, N] (16 kHz); Output: torch float tensor [1, F, D].
+    """
+    def __init__(self, host_onnx_path="", guest_onnx_path="", version="v2",
+                 backend="cpu", host_port=0, host_token="", threads=4, log=print):
+        self.version = version
+        self.feat_dim = 256 if version == "v1" else 768
+        self.log = log
+        self.client = None
+        self.sess = None
+        if host_port and host_onnx_path:
+            self.client = HostOrtClient(host_port, host_token, host_onnx_path,
+                                        backend=backend, log=log, label="HuBERT 特征提取")
+            self.log(f"[加速开关] HuBERT ONNX 代理已启用：宿主桥后端={backend}")
+        else:
+            import onnxruntime as ort
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = max(1, int(threads))
+            so.inter_op_num_threads = 1
+            self.sess = ort.InferenceSession(guest_onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+            self.log(f"[加速开关] HuBERT ONNX 使用本地 ORT CPU：{guest_onnx_path}")
+
+    def features(self, source):
+        import numpy as np
+        import torch
+        arr = source.detach().float().cpu().numpy() if hasattr(source, "detach") else np.asarray(source)
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        out = self.client.run({"input_values": arr}) if self.client is not None else self.sess.run(None, {"input_values": arr})[0]
+        out = np.asarray(out, dtype=np.float32)
+        if out.size % self.feat_dim != 0:
+            raise RuntimeError(f"HuBERT ONNX 输出大小 {out.size} 与特征维度 {self.feat_dim} 不匹配")
+        frames = out.size // self.feat_dim
+        dev = source.device if torch.is_tensor(source) else torch.device("cpu")
+        return torch.from_numpy(out.reshape(1, frames, self.feat_dim)).to(device=dev)

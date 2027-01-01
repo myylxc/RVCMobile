@@ -73,6 +73,7 @@ public class MainActivity extends Activity {
 
     private static final int REQ_AUDIO = 101, REQ_MODEL = 102, REQ_EXPORT = 103, REQ_ACCOMP = 106;
     private static final int REQ_ORT_ENGINE_ZIP = 110, REQ_QNN_SDK_ZIP = 111, REQ_RT_PERM = 112;
+    private static final int REQ_TRAIN_AUDIO = 120, REQ_TRAIN_ZIP = 121;
     private String synthBackend = "pytorch";
     private String rtSelectedPth = "";
     private final int[] rtPitch = {0}, rtFormant = {0}, rtBlockMs = {160};
@@ -126,7 +127,7 @@ public class MainActivity extends Activity {
         accompDispName = prefs().getString("accompDispName", "");
         buildRootUi();
         int openTabExtra = getIntent().getIntExtra("openTab", 0);
-        if (openTabExtra > 0 && openTabExtra <= 5) showTab(openTabExtra);
+        if (openTabExtra > 0 && openTabExtra <= 6) showTab(openTabExtra);
         Intent si = new Intent(this, EngineService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(si); else startService(si);
         bindService(si, conn, Context.BIND_AUTO_CREATE);
@@ -137,6 +138,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         main.removeCallbacks(rtTicker);
+        main.removeCallbacks(trainTicker);
         if (player != null) { try { player.release(); } catch (Throwable ignored) {} player = null; }
         if (bound && engine != null) { engine.removeListener(engineListener); unbindService(conn); bound = false; }
         super.onDestroy();
@@ -159,7 +161,7 @@ public class MainActivity extends Activity {
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout tabs = new LinearLayout(this);
-        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声"};
+        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声", "训练"};
         for (int i = 0; i < names.length; i++) {
             final int tab = i;
             Button b = Ui.button(this, names[i], i == 0 ? Ui.ACCENT : Color.parseColor("#25304A"));
@@ -200,6 +202,7 @@ public class MainActivity extends Activity {
 
     private void showTab(int tab) {
         main.removeCallbacks(rtTicker);
+        main.removeCallbacks(trainTicker);
         currentTab = tab;
         content.removeAllViews();
         LinearLayout col = new LinearLayout(this);
@@ -212,9 +215,11 @@ public class MainActivity extends Activity {
         else if (tab == 2) buildModelsPage(col);
         else if (tab == 3) buildWebUiPage(col);
         else if (tab == 4) buildTerminalPage(col);
-        else buildRealtimePage(col);
+        else if (tab == 5) buildRealtimePage(col);
+        else buildTrainingPage(col);
         refreshHeader(); refreshEnvStatus();
         if (currentTab == 5) { refreshRtStatusViews(); main.postDelayed(rtTicker, 1000); }
+        if (currentTab == 6) { refreshTrainLiveLabel(); main.postDelayed(trainTicker, 1500); }
     }
 
     private Button addBtn(LinearLayout parent, String text, int color, Runnable r) {
@@ -393,6 +398,53 @@ public class MainActivity extends Activity {
         c2.addView(Ui.text(this, "声码器合成后端（选 ONNX 会自动把所选 .pth 转为合成器 ONNX，已转换且哈希一致则秒复用）", 13, Ui.MUTED));
         c2.addView(sbSpinner);
         c2.addView(Ui.text(this, "说明：ONNX 合成短内容通常比原版分段 PyTorch 更快，具体提速倍数因手机芯片而异。选 QNN NPU 需先在「模型」页安装加速引擎并导入高通 QNN SDK 库（本开源包不含高通专有库）；QNN 失败会明确回退 CPU 并在日志标明，绝不假装加速生效。", 12, Ui.MUTED));
+        LinearLayout optCard = Ui.card(this);
+        optCard.addView(Ui.title(this, "独立加速优化开关（默认关闭，防负优化）"));
+        optCard.addView(Ui.text(this, "以下两个开关相互独立，可按需单独开启做对比测试。若开启后音质异常、速度反而变慢或设备不兼容，关闭对应开关即可恢复原行为；两种模式的分段缓存互相隔离，不会串用。", 12, Ui.MUTED));
+        final CheckBox cbBucket = Ui.check(this, "开关①：ONNX 定长桶补齐（减少 NNAPI 换形状重编译，仅对 ONNX 声码器生效）", prefs().getBoolean("onnxBucketPad", false));
+        cbBucket.setContentDescription("开关一，ONNX 声码器定长桶补齐加速，勾选开启");
+        cbBucket.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("onnxBucketPad", v).apply());
+        optCard.addView(cbBucket);
+
+        final CheckBox cbHub = Ui.check(this, "开关②：HuBERT 特征提取改用宿主 ONNX 加速（首次开启自动导出约 360MB）", prefs().getBoolean("hubertOnnx", false));
+        cbHub.setContentDescription("开关二，HuBERT 特征提取改用宿主 ONNX 加速，勾选开启");
+        cbHub.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("hubertOnnx", v).apply());
+        optCard.addView(cbHub);
+
+        final String[] hubBeVals = {"cpu", "nnapi"};
+        String[] hubBeLabels = {"HuBERT ONNX 后端：宿主 CPU（推荐默认，稳且快）", "HuBERT ONNX 后端：宿主 NNAPI（实验，适合 NPU 兼容好的机型）"};
+        String savedHubBe = prefs().getString("hubertOnnxBackend", "cpu");
+        Spinner hubBeSpin = new Spinner(this);
+        ArrayAdapter<String> hubBeAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, hubBeLabels);
+        hubBeAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        hubBeSpin.setAdapter(hubBeAd);
+        hubBeSpin.setSelection("nnapi".equals(savedHubBe) ? 1 : 0);
+        hubBeSpin.setContentDescription("HuBERT ONNX 推理后端选择");
+        hubBeSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putString("hubertOnnxBackend", hubBeVals[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        optCard.addView(hubBeSpin);
+
+        final String[] hubVerVals = {"auto", "v1", "v2"};
+        String[] hubVerLabels = {"HuBERT 版本：自动匹配模型（推荐）", "HuBERT 版本：v1（256维特征模型）", "HuBERT 版本：v2（768维特征模型）"};
+        String savedHubVer = prefs().getString("hubertOnnxVersion", "auto");
+        Spinner hubVerSpin = new Spinner(this);
+        ArrayAdapter<String> hubVerAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, hubVerLabels);
+        hubVerAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        hubVerSpin.setAdapter(hubVerAd);
+        int hvIdx = 0;
+        for (int i = 0; i < hubVerVals.length; i++) if (hubVerVals[i].equals(savedHubVer)) hvIdx = i;
+        hubVerSpin.setSelection(hvIdx);
+        hubVerSpin.setContentDescription("HuBERT 版本选择");
+        hubVerSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putString("hubertOnnxVersion", hubVerVals[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        optCard.addView(hubVerSpin);
+        optCard.addView(Ui.text(this, "说明：开启 HuBERT ONNX 后若推理异常会自动回退官方 PyTorch HuBERT 并在日志写明，不会直接中断翻唱。", 12, Ui.MUTED));
+        col.addView(optCard);
+
         attachIntSeek(c2, "人声增益", 200, vocalGainPct[0], p -> { vocalGainPct[0] = p; return p + "%"; });
         attachIntSeek(c2, "伴奏增益", 150, accompGainPct[0], p -> { accompGainPct[0] = p; return p + "%"; });
         col.addView(c2);
@@ -441,6 +493,10 @@ public class MainActivity extends Activity {
             p.put("accompGain", accompGainPct[0] / 100.0f); p.put("format", selectedFormat); p.put("skipSeparation", skipSeparation);
             p.put("segSec", prefs().getInt("segSec", 15));
             p.put("synthBackend", synthBackend);
+            p.put("bucketPad", prefs().getBoolean("onnxBucketPad", false));
+            p.put("hubertOnnx", prefs().getBoolean("hubertOnnx", false));
+            p.put("hubertOnnxBackend", prefs().getString("hubertOnnxBackend", "cpu"));
+            p.put("hubertOnnxVersion", prefs().getString("hubertOnnxVersion", "auto"));
             p.put("accompInputName", accompInputName);
             engine.startCover(p);
         });
@@ -763,6 +819,265 @@ public class MainActivity extends Activity {
         });
         fullBtn(cQnn, "刷新加速引擎状态", Color.parseColor("#25304A"), () -> { if (engine != null) { engine.getOrtBridge(); } showTab(2); });
         col.addView(cQnn);
+    }
+
+    // --- Official full-feature training page (tab index 6) ---
+    private EditText trExpEdit;
+    private TextView trMatLabel, expDetailLabel, trainLiveLabel;
+
+    private void refreshTrainLiveLabel() {
+        if (trainLiveLabel == null || engine == null) return;
+        StringBuilder sb = new StringBuilder();
+        sb.append(engine.isBusy() ? ("正在运行：" + engine.getBusyLabel()) : "当前空闲（无后台翻唱/训练任务）");
+        if (engine.trainStartMs > 0 && (!engine.trainStageText.isEmpty() || engine.isBusy())) {
+            long sec = Math.max(0, (System.currentTimeMillis() - engine.trainStartMs) / 1000);
+            sb.append(" | 本次训练用时 ").append(sec / 60).append(" 分 ").append(sec % 60).append(" 秒");
+        }
+        if (!engine.trainStageText.isEmpty()) sb.append("\n当前阶段：").append(engine.trainStageText);
+        if (!engine.trainProgressText.isEmpty()) sb.append("\n训练进度：").append(engine.trainProgressText);
+        if (!engine.trainLossText.isEmpty()) sb.append("\n最新损失：").append(engine.trainLossText);
+        trainLiveLabel.setText(sb.toString());
+    }
+
+    private final Runnable trainTicker = new Runnable() {
+        @Override public void run() {
+            if (currentTab == 6) { refreshTrainLiveLabel(); main.postDelayed(this, 1500); }
+        }
+    };
+
+    private EditText trEdit(LinearLayout parent, String label, String key, String defVal, boolean numeric, boolean decimal) {
+        TextView tv = Ui.text(this, label, 13, Ui.TEXT);
+        tv.setContentDescription(label);
+        parent.addView(tv);
+        final EditText et = new EditText(this);
+        et.setText(prefs().getString(key, defVal));
+        et.setSingleLine(true);
+        if (numeric) et.setInputType(decimal ? (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL) : InputType.TYPE_CLASS_NUMBER);
+        et.setTextColor(Ui.TEXT); et.setHintTextColor(Ui.MUTED);
+        et.setContentDescription(label + "，当前值 " + et.getText().toString());
+        et.setTag(key);
+        et.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) { prefs().edit().putString(key, s.toString()).apply(); }
+            public void afterTextChanged(android.text.Editable e) {}
+        });
+        parent.addView(et);
+        return et;
+    }
+
+    private Spinner trSpin(LinearLayout parent, String label, String[] vals, String[] labels, String key, String defVal) {
+        TextView tv = Ui.text(this, label, 13, Ui.MUTED);
+        parent.addView(tv);
+        Spinner sp = new Spinner(this);
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sp.setAdapter(ad);
+        sp.setContentDescription(label);
+        String cur = prefs().getString(key, defVal);
+        int idx = 0;
+        for (int i = 0; i < vals.length; i++) if (vals[i].equals(cur)) idx = i;
+        sp.setSelection(idx);
+        sp.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putString(key, vals[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        parent.addView(sp);
+        return sp;
+    }
+
+    private int trInt(String key, int defVal, int min, int max) {
+        String s = prefs().getString(key, String.valueOf(defVal)).trim();
+        try { int v = Integer.parseInt(s); return Math.max(min, Math.min(max, v)); }
+        catch (Throwable t) { return defVal; }
+    }
+
+    private float trFloat(String key, float defVal, float min, float max) {
+        String s = prefs().getString(key, String.valueOf(defVal)).trim();
+        try { float v = Float.parseFloat(s); return Math.max(min, Math.min(max, v)); }
+        catch (Throwable t) { return defVal; }
+    }
+
+    private void startTrainingMode(String expName, int stPre, int stF0, int stHub, int stTrain, int stIdx, boolean ifF0Val) {
+        if (engine == null) return;
+        if (engine.isBusy()) { toast("已有任务在运行：" + engine.getBusyLabel() + "，请先停止或等待完成"); return; }
+        File dir = engine.getTrainingInputsDir(expName);
+        if (stPre == 1) {
+            File[] fs = dir.listFiles();
+            if (fs == null || fs.length == 0) { toast("尚未导入训练音频素材，请先点上方「导入训练音频」或「导入训练数据集 ZIP」"); return; }
+        }
+        String preMode = prefs().getString("trPreMode", "auto");
+        String pg = "auto", pd = "auto";
+        if ("none".equals(preMode)) { pg = ""; pd = ""; }
+        else if ("custom".equals(preMode)) {
+            pg = prefs().getString("trCustomG", "").trim();
+            pd = prefs().getString("trCustomD", "").trim();
+            if (pg.isEmpty() || pd.isEmpty()) { toast("自定义底模模式下，请把自定义 G 和 D 底模的 guest 路径都填完整（或改回自动匹配）"); return; }
+        }
+        Map<String, Object> m = new HashMap<>();
+        m.put("expName", expName);
+        m.put("sr", prefs().getString("trSr", "40k"));
+        m.put("version", prefs().getString("trVersion", "v2"));
+        m.put("spkId", trInt("trSpkId", 0, 0, 109));
+        m.put("batchSize", trInt("trBatchSize", 4, 1, 128));
+        m.put("totalEpoch", trInt("trTotalEpoch", 100, 1, 10000));
+        m.put("saveEpoch", trInt("trSaveEpoch", 10, 1, 10000));
+        m.put("ifLatest", prefs().getBoolean("trIfLatest", true) ? 1 : 0);
+        m.put("saveEveryWeights", prefs().getBoolean("trSaveWeights", true) ? 1 : 0);
+        m.put("ifF0", ifF0Val ? 1 : 0);
+        m.put("workers", trInt("trWorkers", 2, 1, 16));
+        m.put("seconds", trFloat("trSeconds", 3.7f, 0.5f, 30f));
+        m.put("indexWorkers", trInt("trIndexWorkers", 4, 1, 32));
+        m.put("forceFeatures", prefs().getBoolean("trForceFeat", false) ? 1 : 0);
+        m.put("pretrainG", pg); m.put("pretrainD", pd);
+        m.put("stagePreprocess", stPre); m.put("stageF0", stF0); m.put("stageHubert", stHub);
+        m.put("stageTrain", stTrain); m.put("stageIndex", stIdx);
+        prefs().edit().putString("trExpName", expName).apply();
+        engine.startTraining(m);
+        toast("已启动官方训练任务：实验「" + expName + "」（详细进度见下方日志与上方状态卡）");
+    }
+
+    private void buildTrainingPage(LinearLayout col) {
+        LinearLayout top = Ui.card(this);
+        top.addView(Ui.title(this, "官方全功能模型训练（完整官方流程，非简化版）"));
+        top.addView(Ui.text(this,
+            "直接调用 rootfs 里的官方 RVC 训练模块，与官方 WebUI 完全同源：\n" +
+            "① train.preprocess 切片切分 → ② train.dataset.extract_f0 官方 AstraF0 音高 → ③ extract_hubert_feature 官方 HuBERT 特征 → ④ train.train 官方完整训练（含判别器/生成器/优化器状态与断点续训） → ⑤ train_index 官方 FAISS 特征索引。\n\n" +
+            "【断点续训】直接以相同「实验名」再次执行训练即可，官方 train.py 会自动在 logs/实验名 下匹配最新 G/D 检查点恢复优化器与 epoch，无需手动指定文件。\n" +
+            "【速度预期，请如实了解】手机纯 CPU 训练包含反向传播，比推理慢得多，几百轮完整训练可能需要数小时到数天。强烈建议先用 1~3 分钟干净人声、batch_size 2~4、总轮数 5~20 试跑通流程，之后分批续训。训练出的音色 .pth 会直接出现在「AI翻唱」音色列表。", 13, Ui.TEXT));
+        trainLiveLabel = Ui.text(this, "", 13, Ui.GREEN);
+        trainLiveLabel.setContentDescription("训练实时状态");
+        top.addView(trainLiveLabel);
+        refreshTrainLiveLabel();
+        col.addView(top);
+
+        LinearLayout c1 = Ui.card(this);
+        c1.addView(Ui.title(this, "1. 实验名与训练素材"));
+        trExpEdit = trEdit(c1, "实验名（中英文/数字/下划线，同名即续训；只允许文字数字下划线短横线）", "trExpName", "myvoice", false, false);
+        trMatLabel = Ui.text(this, engine != null ? engine.describeTrainingInputs(prefs().getString("trExpName", "myvoice")) : "服务连接中…", 13, Ui.TEXT);
+        trMatLabel.setContentDescription("当前训练素材列表");
+        c1.addView(trMatLabel);
+        fullBtn(c1, "导入训练音频（可多选 wav / mp3 / flac / m4a / ogg）", Ui.ACCENT, () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("audio/*");
+            it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(it, REQ_TRAIN_AUDIO);
+        });
+        fullBtn(c1, "导入训练数据集 ZIP（自动解压包内音频到该实验素材目录）", Ui.ACCENT, () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("*/*");
+            startActivityForResult(it, REQ_TRAIN_ZIP);
+        });
+        fullBtn(c1, "清空当前实验名对应的已导入素材", Color.parseColor("#A63B4F"), () -> {
+            if (engine == null) return;
+            String exp = EngineService.cleanExpName(trExpEdit.getText().toString());
+            engine.clearTrainingInputs(exp);
+            trMatLabel.setText(engine.describeTrainingInputs(exp));
+            toast("已清空该实验的已导入素材");
+        });
+        c1.addView(Ui.text(this, "提示：导入素材存放在 shared/training_inputs/实验名/，训练时会用 ffmpeg 自动统一转成目标采样率单声道 WAV 再交给官方切片，兼容 mp3/m4a 等格式。", 12, Ui.MUTED));
+        col.addView(c1);
+
+        LinearLayout c2 = Ui.card(this);
+        c2.addView(Ui.title(this, "2. 已有训练实验与断点查询"));
+        final List<String> exps = new ArrayList<>();
+        if (engine != null) exps.addAll(engine.listTrainingExperiments());
+        final String[] expArr = exps.isEmpty() ? new String[]{"（暂无已有实验，刷新重试）"} : exps.toArray(new String[0]);
+        final Spinner expSpin = new Spinner(this);
+        ArrayAdapter<String> expAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, expArr);
+        expAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        expSpin.setAdapter(expAd);
+        expSpin.setContentDescription("已有训练实验下拉列表");
+        c2.addView(expSpin);
+        expDetailLabel = Ui.text(this, exps.isEmpty() ? "logs/ 下暂未发现已有训练实验。" : engine.describeExperiment(exps.get(0)), 12, Ui.MUTED);
+        c2.addView(expDetailLabel);
+        expSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
+                if (engine != null && pos < exps.size()) expDetailLabel.setText(engine.describeExperiment(exps.get(pos)));
+            }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        fullBtn(c2, "把下拉框选中的实验填入上方实验名（用于查看断点 / 续训）", Ui.GREEN, () -> {
+            int pos = expSpin.getSelectedItemPosition();
+            if (pos >= 0 && pos < exps.size()) {
+                trExpEdit.setText(exps.get(pos));
+                if (engine != null) trMatLabel.setText(engine.describeTrainingInputs(exps.get(pos)));
+                expDetailLabel.setText(engine.describeExperiment(exps.get(pos)));
+                toast("已填入实验名「" + exps.get(pos) + "」，点下方「直接训练 / 断点续训」即可接着训");
+            } else toast("暂无已有实验可选");
+        });
+        fullBtn(c2, "刷新已有实验列表", Ui.ACCENT, () -> showTab(6));
+        col.addView(c2);
+
+        LinearLayout c3 = Ui.card(this);
+        c3.addView(Ui.title(this, "3. 官方训练参数（与官方 WebUI / train.py 一致）"));
+        trSpin(c3, "模型版本 version", new String[]{"v2", "v1"}, new String[]{"v2（768维特征，主流音色）", "v1（256维特征，经典旧模型）"}, "trVersion", "v2");
+        trSpin(c3, "采样率 sample_rate", new String[]{"32k", "40k", "48k"}, new String[]{"32k（更省内存）", "40k（推荐默认，兼顾音质与速度）", "48k（高采样率）"}, "trSr", "40k");
+        // Fix sr spinner labels/values mapping consistency: use values array matching labels order below.
+        final String[] ifF0Vals = {"1", "0"};
+        trSpin(c3, "是否启用音高引导（if_f0）", new String[]{"1", "0"}, new String[]{"开启音高 NSF（官方默认，翻唱音色必选）", "关闭音高（非 F0 模式，特殊场景）"}, "trIfF0Str", "1");
+
+        trSpin(c3, "预训练底模（pretrainG / pretrainD）", new String[]{"auto", "none", "custom"},
+            new String[]{"自动匹配官方离线底模（推荐，assets/pretrained 或 pretrained_v2 对应采样率）", "不使用预训练底模（从零开始训练，收敛慢、不推荐小数据集）", "自定义底模 guest 路径（在下方填写）"}, "trPreMode", "auto");
+        trEdit(c3, "自定义生成器底模 G 路径（guest 绝对路径，如 /mnt/rvc/... 或 /opt/rvc/...，仅自定义模式生效）", "trCustomG", "", false, false);
+        trEdit(c3, "自定义判别器底模 D 路径（同上）", "trCustomD", "", false, false);
+
+        trEdit(c3, "说话人 ID spk_id（单说话人默认 0）", "trSpkId", "0", true, false);
+        trEdit(c3, "批大小 batch_size（手机 CPU 建议 2~4，内存不足降到 1~2）", "trBatchSize", "4", true, false);
+        trEdit(c3, "总训练轮数 total_epoch（试跑建议 5~20，正式训练如 100~500）", "trTotalEpoch", "100", true, false);
+        trEdit(c3, "保存间隔轮数 save_every_epoch（每几轮保存一次 G/D 检查点）", "trSaveEpoch", "10", true, false);
+        trEdit(c3, "预处理切片并行进程数 workers（内存紧张设 1）", "trWorkers", "2", true, false);
+        trEdit(c3, "切片长度秒数 seconds（官方默认 3.7，必须 > 0.3）", "trSeconds", "3.7", true, true);
+        trEdit(c3, "索引构建并行数 workers（默认 4）", "trIndexWorkers", "4", true, false);
+
+        final CheckBox cbLatest = Ui.check(this, "只保留最新 G/D 检查点（if_save_latest，官方默认开，省存储防撑爆空间）", prefs().getBoolean("trIfLatest", true));
+        cbLatest.setContentDescription("只保留最新训练检查点开关");
+        cbLatest.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("trIfLatest", v).apply());
+        c3.addView(cbLatest);
+        final CheckBox cbW = Ui.check(this, "每次保存时额外导出可直接推理的音色小 .pth 到 assets/weights（if_save_every_weights）", prefs().getBoolean("trSaveWeights", true));
+        cbW.setContentDescription("自动导出可推理音色权重开关");
+        cbW.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("trSaveWeights", v).apply());
+        c3.addView(cbW);
+        final CheckBox cbForce = Ui.check(this, "强制重新生成 F0 与 HuBERT 特征缓存（换底模/重切素材后勾；普通续训不要勾）", prefs().getBoolean("trForceFeat", false));
+        cbForce.setContentDescription("强制重提特征缓存开关");
+        cbForce.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("trForceFeat", v).apply());
+        c3.addView(cbForce);
+        col.addView(c3);
+
+        LinearLayout c4 = Ui.card(this);
+        c4.addView(Ui.title(this, "4. 一键全流程 或 官方分步执行"));
+        c4.addView(Ui.text(this, "「一键全流程」依次执行官方全部 5 步；「直接训练/断点续训」跳过切片与特征提取，适合切好素材后反复续训（最省时间）。多说话人 manifest 训练请切到「完整WebUI」页启动官方 WebUI 训练页操作。", 12, Ui.MUTED));
+
+        fullBtn(c4, "▶ 一键全流程训练（切片 → F0 → HuBERT → 训练 → 索引）", Ui.GREEN, () -> {
+            String exp = EngineService.cleanExpName(trExpEdit.getText().toString());
+            boolean f0 = "1".equals(prefs().getString("trIfF0Str", "1"));
+            startTrainingMode(exp, 1, 1, 1, 1, 1, f0);
+        });
+        fullBtn(c4, "① 只跑官方切片预处理（重新切分已导入素材）", Ui.ACCENT, () -> {
+            startTrainingMode(EngineService.cleanExpName(trExpEdit.getText().toString()), 1, 0, 0, 0, 0, "1".equals(prefs().getString("trIfF0Str", "1")));
+        });
+        fullBtn(c4, "②③ 只跑特征提取（官方 AstraF0 + HuBERT）", Ui.ACCENT, () -> {
+            startTrainingMode(EngineService.cleanExpName(trExpEdit.getText().toString()), 0, 1, 1, 0, 0, "1".equals(prefs().getString("trIfF0Str", "1")));
+        });
+        fullBtn(c4, "④ 直接训练 / 断点续训（跳过切片与特征提取，接着上次进度）", Ui.GREEN, () -> {
+            startTrainingMode(EngineService.cleanExpName(trExpEdit.getText().toString()), 0, 0, 0, 1, 0, "1".equals(prefs().getString("trIfF0Str", "1")));
+        });
+        fullBtn(c4, "④+⑤ 训练/续训完成后接着训练特征索引（推荐日常续训用）", Ui.GREEN, () -> {
+            startTrainingMode(EngineService.cleanExpName(trExpEdit.getText().toString()), 0, 0, 0, 1, 1, "1".equals(prefs().getString("trIfF0Str", "1")));
+        });
+        fullBtn(c4, "⑤ 只训练 FAISS 特征索引（索引用于翻唱时改善音色还原度）", Ui.ACCENT, () -> {
+            startTrainingMode(EngineService.cleanExpName(trExpEdit.getText().toString()), 0, 0, 0, 0, 1, "1".equals(prefs().getString("trIfF0Str", "1")));
+        });
+        fullBtn(c4, "■ 停止当前训练 / 取消任务（已保存断点与切片全部保留）", Color.parseColor("#A63B4F"), () -> {
+            if (engine != null) engine.cancelTask("训练页停止按钮");
+            main.postDelayed(this::refreshTrainLiveLabel, 1000);
+        });
+        fullBtn(c4, "去「AI翻唱」选用训练出的音色模型", Ui.ACCENT, () -> showTab(1));
+        fullBtn(c4, "去「模型」页查看已生成的 .pth / .index", Ui.ACCENT, () -> showTab(2));
+        fullBtn(c4, "打开「完整WebUI」页（含官方 Gradio 训练面板入口）", Color.parseColor("#25304A"), () -> {
+            toast("提示：启动完整 WebUI 后，在顶部切换到「训练」标签即可使用官方网页训练面板（与当前任务互斥，勿同时跑）");
+            showTab(3);
+        });
+        col.addView(c4);
     }
 
     private void buildRealtimePage(LinearLayout col) {
@@ -1090,6 +1405,28 @@ public class MainActivity extends Activity {
                 }
                 main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); });
             }).start();
+        } else if (requestCode == REQ_TRAIN_AUDIO || requestCode == REQ_TRAIN_ZIP) {
+            final List<Uri> uris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+            } else if (data.getData() != null) uris.add(data.getData());
+            final String exp = EngineService.cleanExpName(trExpEdit != null ? trExpEdit.getText().toString() : prefs().getString("trExpName", "myvoice"));
+            prefs().edit().putString("trExpName", exp).apply();
+            if (!uris.isEmpty() && engine != null) {
+                toast("正在导入 " + uris.size() + " 个训练素材文件到实验「" + exp + "」…");
+                new Thread(() -> {
+                    try {
+                        final String msg = engine.importTrainingUris(uris, exp);
+                        main.post(() -> {
+                            toast("训练素材导入完成");
+                            if (trMatLabel != null) trMatLabel.setText(msg);
+                            if (currentTab == 6) refreshTrainLiveLabel();
+                        });
+                    } catch (Throwable t) {
+                        main.post(() -> toast("训练素材导入失败：" + t.getMessage()));
+                    }
+                }).start();
+            }
         } else if (requestCode == REQ_ORT_ENGINE_ZIP) {
             Uri u = data.getData();
             if (u != null && engine != null) {
