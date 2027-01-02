@@ -56,7 +56,7 @@ public final class UpdateManager {
             c.setConnectTimeout(connectMs);
             c.setReadTimeout(readMs);
             c.setRequestProperty("User-Agent", "RVCMobile-Updater/1.0 (Android; +https://github.com/myylxc/RVCMobile)");
-            c.setRequestProperty("Accept", "*/*");
+            c.setRequestProperty("Accept", "application/vnd.github+json, */*");
             c.setUseCaches(false);
             c.setRequestProperty("Cache-Control", "no-cache");
             int code = c.getResponseCode();
@@ -124,7 +124,6 @@ public final class UpdateManager {
         String apiUrl = normalizeProxyPrefix(proxyPrefix).isEmpty() ? API_LATEST : (normalizeProxyPrefix(proxyPrefix) + API_LATEST);
         HttpURLConnection c = openFollowing(apiUrl, 10000, 12000);
         try {
-            c.setRequestProperty("Accept", "application/vnd.github+json");
             int code = c.getResponseCode();
             if (code != 200) throw new IOException("GitHub API HTTP " + code);
             InputStream in = c.getInputStream();
