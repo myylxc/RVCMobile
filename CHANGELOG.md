@@ -1,3 +1,14 @@
+## v1.0.22（versionCode 23，2027-01-02）—— 修复「选择其他签名包」点击闪退（v1.0.21 线上包已撤回合并至此）
+
+> 说明：v1.0.21 的 GitHub Release 与 tag 应作者要求撤回删除，其「在线 zip 脚本补丁更新」与精简作者栏功能全部合并保留在本 v1.0.22 中统一发布。
+
+- **修复「检查更新 → 手动选择其他 APK 包 / 更换签名包」点击即闪退**：根因是 v1.0.20 中弹窗 `labels` 数组按全部资产数分配、只填了 APK 项，剩余数组元素为 `null`，系统 `ArrayAdapter` 渲染到空项时调用 `toString()` 抛 `NullPointerException` 导致 Activity 崩溃。
+- **加固内容**：
+  - 过滤时跳过 `name` 为空或非 `.apk` 的资产，先用 `List<String>` 收集再生成等长非空 `String[]`，任何情况下都不会出现 `null` 或空标签。
+  - 列表项直观标注「【推荐·匹配当前签名】」或「【其他签名包】」+ 文件名 + 大小（MB）。
+  - 弹窗创建整体包裹 `try/catch(Throwable)` 保护；点击条目回调加入数组越界检查、固定 `relSnap` 快照引用并独立 `try/catch`，即使极端异常也只弹 Toast 提示而绝不闪退。
+  - 同步加固了「手动选择 Release 中的补丁 zip」弹窗的非空标签、越界检查与异常保护。
+
 ## v1.0.21（versionCode 22，2027-01-02）—— 在线 zip 脚本补丁更新（不重装 APK）
 
 - 「关于」页新增独立卡片「zip 脚本补丁更新」：支持一键在线检查并下载最新 Release 中的脚本补丁 zip（`RVCMobile-patch-vX.Y.Z.zip`），或手动选择该 Release 中其他补丁 zip、选择本地补丁 zip。

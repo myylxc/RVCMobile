@@ -1640,7 +1640,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.21"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.22"; }
     }
 
     private long currentVersionCode() {
@@ -1867,24 +1867,47 @@ public class MainActivity extends Activity {
     }
 
     private void showReleaseAssetPicker() {
-        if (lastRel == null) return;
-        final java.util.List<UpdateManager.AssetInfo> apks = new java.util.ArrayList<>();
-        final String[] labels = new String[apks.size()];
-        for (UpdateManager.AssetInfo a : lastRel.assets) {
-            if (a.name.endsWith(".apk")) apks.add(a);
+        try {
+            if (lastRel == null) { toast("请先点击「检查更新」获取 GitHub Release 列表"); return; }
+            final UpdateManager.ReleaseInfo relSnap = lastRel;
+            final java.util.List<UpdateManager.AssetInfo> apks = new java.util.ArrayList<>();
+            for (UpdateManager.AssetInfo a : relSnap.assets) {
+                if (a != null && a.name != null && a.name.toLowerCase(java.util.Locale.US).endsWith(".apk")) apks.add(a);
+            }
+            if (apks.isEmpty()) { toast("该 Release 中没有 APK 附件"); return; }
+            UpdateManager.AssetInfo rec = null;
+            try { rec = UpdateManager.selectMatchingAsset(relSnap, getInstalledCertSha256(), new StringBuilder()); } catch (Throwable ignored) {}
+            final java.util.List<String> labelList = new java.util.ArrayList<>();
+            for (int i = 0; i < apks.size(); i++) {
+                UpdateManager.AssetInfo a = apks.get(i);
+                String nm = (a.name != null && !a.name.isEmpty()) ? a.name : ("安装包 " + (i + 1));
+                String sz = a.size > 0 ? String.format(java.util.Locale.US, "%.2f MB", a.size / 1048576.0) : "大小未知";
+                String tag = (rec != null && rec.name != null && rec.name.equals(a.name)) ? "【推荐·匹配当前签名】" : "【其他签名包】";
+                labelList.add(tag + "\n" + nm + "\n" + sz);
+            }
+            final String[] labels = labelList.toArray(new String[0]);
+            for (int i = 0; i < labels.length; i++) { if (labels[i] == null) labels[i] = "安装包 " + (i + 1); }
+            AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("选择要下载的 APK（注意签名需与当前一致）");
+            b.setItems(labels, (d, which) -> {
+                try {
+                    if (which < 0 || which >= apks.size()) return;
+                    UpdateManager.AssetInfo chosen = apks.get(which);
+                    if (chosen == null) return;
+                    lastAsset = chosen;
+                    setUpStatus("已选择安装包：" + chosen.name);
+                    startDownloadUpdate(relSnap, chosen);
+                } catch (Throwable t2) {
+                    try { toast("选择安装包失败：" + t2.getMessage()); } catch (Throwable ignored) {}
+                }
+            });
+            b.setNegativeButton("取消", null);
+            b.show();
+        } catch (Throwable t) {
+            try {
+                toast("打开选包列表异常：" + t.getMessage());
+                setUpStatus("打开选包列表异常：" + t.getClass().getSimpleName() + ": " + t.getMessage());
+            } catch (Throwable ignored) {}
         }
-        if (apks.isEmpty()) { toast("该 Release 中没有 APK 附件"); return; }
-        for (int i = 0; i < apks.size(); i++) {
-            labels[i] = apks.get(i).name + (apks.get(i).size > 0 ? "（" + String.format(java.util.Locale.US, "%.2f", apks.get(i).size / 1048576.0) + " MB）" : "");
-        }
-        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("选择要下载的 APK（注意签名需与当前一致）");
-        b.setItems(labels, (d, which) -> {
-            lastAsset = apks.get(which);
-            setUpStatus("已选择安装包：" + lastAsset.name);
-            startDownloadUpdate(lastRel, lastAsset);
-        });
-        b.setNegativeButton("取消", null);
-        b.show();
     }
 
     private void startDownloadUpdate(UpdateManager.ReleaseInfo rel, UpdateManager.AssetInfo asset) {
@@ -2054,10 +2077,13 @@ public class MainActivity extends Activity {
             UpdateManager.AssetInfo a = patches.get(i);
             labels[i] = a.name + (a.size > 0 ? "（" + String.format(java.util.Locale.US, "%.0f", a.size / 1024.0) + " KB）" : "");
         }
-        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("选择要下载的脚本补丁 zip（Release " + rel.tag + "）");
-        b.setItems(labels, (d, which) -> confirmStartPatchZip(rel, patches.get(which)));
-        b.setNegativeButton("取消", null);
-        b.show();
+        for (int i = 0; i < labels.length; i++) { if (labels[i] == null || labels[i].isEmpty()) labels[i] = "补丁包 " + (i + 1); }
+        try {
+            AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("选择要下载的脚本补丁 zip（Release " + rel.tag + "）");
+            b.setItems(labels, (d, which) -> { try { if (which >= 0 && which < patches.size()) confirmStartPatchZip(rel, patches.get(which)); } catch (Throwable t2) { toast("选择补丁失败：" + t2.getMessage()); } });
+            b.setNegativeButton("取消", null);
+            b.show();
+        } catch (Throwable t) { toast("打开补丁列表异常：" + t.getMessage()); }
     }
 
     private void confirmStartPatchZip(final UpdateManager.ReleaseInfo rel, final UpdateManager.AssetInfo asset) {
