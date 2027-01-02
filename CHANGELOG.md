@@ -1,5 +1,9 @@
 ## v1.0.29（versionCode 30，2027-01-02）
 
+## v1.0.32（versionCode 33，2027-01-02）
+
+- **加速引擎 v2 永久托管到固定分卷目录 `offline-env`**：`ort-qnn-engine-arm64.zip` 已原样放入 `offline-env` Release（sha256 与 V15 原包一致），App 内一键下载/升级加速引擎的默认地址由硬编码的 `v1.0.15` 改为 `releases/download/offline-env/ort-qnn-engine-arm64.zip`，长期有效不再依赖某个历史版本。
+
 ## v1.0.31（versionCode 32，2027-01-02）
 
 - **修复「分离」页选择音频后点「试听原声」提示文件不存在**：原 `sepInputHost` 误拼为 `rvc-rootfs/mnt/rvc/inputs`（真实目录为 `filesDir/shared/inputs`），现统一通过 `EngineService.getInputAudioFile()` 解析真实路径，并自动修正旧版残留在偏好设置里的错误路径。

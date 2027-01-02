@@ -46,7 +46,7 @@ public class OrtBridge {
     private static final String VERSION_FILE = "engine_version.txt";
 
     public static final String ENGINE_DOWNLOAD_URL =
-            "https://github.com/myylxc/RVCMobile/releases/download/v1.0.15/ort-qnn-engine-arm64.zip";
+            "https://github.com/myylxc/RVCMobile/releases/download/offline-env/ort-qnn-engine-arm64.zip";
 
     private final Context context;
     private final File engineDir, qnnNativeDir, qnnDir, helperDir;
