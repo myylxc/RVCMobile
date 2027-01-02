@@ -1396,12 +1396,15 @@ public class EngineService extends Service {
               try {
                 String hostRoot = tmpRoot.getCanonicalPath();
                 String guestRoot = "/arc_imp";
+                // Guest binary path MUST NOT contain '=' (Android nativeLibraryDir has /data/app/~~xxx==/...==/ paths,
+                // which /usr/bin/env mistakes for VAR=VALUE assignments). Bind lib7zz.so to a clean path inside proot.
+                String guestBin = new File(rootfs, "usr/local/bin").isDirectory() ? "/usr/local/bin/7zz_imp" : "/usr/bin/7zz_imp";
                 List<String> guest = new ArrayList<>();
-                guest.add(sevenZip.getAbsolutePath());
+                guest.add(guestBin);
                 for (String arg : sevenZipArgs) guest.add(arg.replace(hostRoot, guestRoot));
                 List<String> full = new ArrayList<>(buildProotArgs(guest, "/tmp"));
                 int idx = full.indexOf("/usr/bin/env");
-                List<String> bindArgs = java.util.Arrays.asList("-b", hostRoot + ":" + guestRoot);
+                List<String> bindArgs = java.util.Arrays.asList("-b", hostRoot + ":" + guestRoot, "-b", sevenZip.getAbsolutePath() + ":" + guestBin);
                 if (idx > 0) full.addAll(idx, bindArgs);
                 else full.addAll(bindArgs);
                 ArchiveExtractor.execAndWait(full, prootOuterEnv(), null, timeoutSec);

@@ -1,3 +1,9 @@
+## v1.0.27（versionCode 28，2027-01-02）—— 修复 proot 内 `env: 'x' No such file or directory` 导致沙箱解压退出码 127
+
+- **根因**：v1.0.26 的 proot 沙箱方式退出码 127（`/usr/bin/env: 'x': No such file or directory`）是因为 Android 11+ 应用 `nativeLibraryDir` 路径形如 `/data/app/~~xxxx==/com.rvcmobile.app-yyyy==/lib/arm64/lib7zz.so`，**含有 `=` 号**。proot 命令通过 `/usr/bin/env ... <命令> <参数>` 传递 guest 程序时，`env` 把带 `=` 的二进制路径误判为 `变量=值` 赋值吞掉，转而去执行下一个参数 `x`（7-Zip 的解压子命令），于是报 `x` 找不到。
+- **修复**：在 proot 内把 `lib7zz.so` 单独绑定到不含 `=` 的干净路径（优先 `/usr/local/bin/7zz_imp`，备选 `/usr/bin/7zz_imp`）并以该干净路径启动 7-Zip，不再把含 `=` 的宿主 `nativeLibraryDir` 路径传给 `/usr/bin/env`。已在 VM 用带 `==` 的目录路径实测复现原 `env` 报错及修复后正常运行。
+- 解压顺序保持：非 zip 压缩包优先 proot 沙箱解压 → 失败再试本机直接运行；zip 优先 Java 原生解压。导入结果文案与失败提示均保留两路详细原因。
+
 ## v1.0.26（versionCode 27，2027-01-02）—— 修复 7z 解压报「退出码 159」：7zz 改到 proot 沙箱内执行 + zip 恢复原生优先
 
 - **根因**：真机导入 `单田芳.7z` 报 `7-Zip 解压失败（退出码 159）`。退出码 159 并非 7-Zip 自身错误码，而是 `128 + 31`（`SIGSYS` 信号）：纯静态 `7zzs` 直接作为应用子进程在 ColorOS 上运行时触发了系统 **seccomp 系统调用过滤**被内核终止。
