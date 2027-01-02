@@ -1689,11 +1689,11 @@ public class MainActivity extends Activity {
         c1.addView(authorTv);
         c1.addView(Ui.text(this, "英文名由来：YumeLuna = Yume（日语「梦」的音译） + Luna（拉丁语/英语常用「月亮」词根），合起来正好是「梦月」。", 12, Ui.MUTED));
 
-        TextView mailTv = Ui.text(this, "联系方式：shuyue@qq.com", 14, Ui.TEXT);
+        TextView mailTv = Ui.text(this, "联系方式：shuyve@qq.com", 14, Ui.TEXT);
         mailTv.setTextIsSelectable(true);
-        mailTv.setContentDescription("联系方式邮箱 shuyue@qq.com");
+        mailTv.setContentDescription("联系方式邮箱 shuyve@qq.com");
         c1.addView(mailTv);
-        fullBtn(c1, "复制联系邮箱（shuyue@qq.com）", Color.parseColor("#25304A"), () -> copyTextToClip("联系邮箱", "shuyue@qq.com"));
+        fullBtn(c1, "复制联系邮箱（shuyve@qq.com）", Color.parseColor("#25304A"), () -> copyTextToClip("联系邮箱", "shuyve@qq.com"));
 
         TextView repoTv = Ui.text(this, "开源仓库：https://github.com/myylxc/RVCMobile", 14, Ui.TEXT);
         repoTv.setTextIsSelectable(true);

@@ -1,7 +1,7 @@
 ## v1.0.20（versionCode 21，2027-01-02）—— 新增「关于」页：作者信息、GitHub 在线检测更新 + 代理加速下载
 
 - **新增第 8 页签「关于」**
-  - 作者：**梦月（YumeLuna）**（Yume = 梦，Luna = 月，合为「梦月」）；联系方式：`shuyue@qq.com`；开源仓库：`https://github.com/myylxc/RVCMobile`。提供一键复制邮箱、复制仓库地址、浏览器打开仓库按钮，文字均可长按选择。
+  - 作者：**梦月（YumeLuna）**（Yume = 梦，Luna = 月，合为「梦月」）；联系方式：`shuyve@qq.com`；开源仓库：`https://github.com/myylxc/RVCMobile`。提供一键复制邮箱、复制仓库地址、浏览器打开仓库按钮，文字均可长按选择。
   - 显示当前安装版本号（versionName/versionCode）与当前安装包签名类型。
 - **GitHub 在线检测更新 + 在线下载更新包**
   - 主通道 GitHub API `releases/latest`，失败自动回退网页跳转识别 tag 拼接官方直链。
