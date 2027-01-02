@@ -202,7 +202,14 @@ public class RealtimeVoiceService extends Service {
             if ("onnx".equals(mode)) {
                 if (pthName == null || pthName.isEmpty()) throw new Exception("请先选择一个音色模型");
                 statusText = "正在准备 ONNX 合成器模型（已转换则秒过）…";
-                File onnxHost = eng.ensureOnnxModelForPth(pthName);
+                File onnxHost;
+                if (pthName != null && pthName.startsWith("onnx:")) {
+                    onnxHost = new File(eng.getOnnxModelsDir(), new File(pthName.substring(5)).getName());
+                    if (!onnxHost.isFile()) throw new Exception("纯 ONNX 音色模型不存在：" + onnxHost.getName() + "，请在「模型」页重新导入");
+                    log("[实时变声] 直接使用导入的纯 ONNX 音色模型：" + onnxHost.getName() + "（若 QNN/NNAPI 加载失败可切换 ONNX CPU 后端）");
+                } else {
+                    onnxHost = eng.ensureOnnxModelForPth(pthName);
+                }
                 if (onnxHost == null || !onnxHost.isFile()) throw new Exception("ONNX 合成器导出失败，请查看日志");
                 onnxGuestPath = "/mnt/rvc/onnx_models/" + onnxHost.getName();
                 log("[实时变声] 使用合成器模型：" + onnxGuestPath + "（后端=" + backend + "）");

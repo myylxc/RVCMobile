@@ -399,11 +399,13 @@ class OnnxSynthRunner:
         self.meta = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else {
             "if_f0": 1, "feat_dim": 768, "inter_channels": 192, "tgt_sr": 48000, "sin_dim": 1
         }
+        self._meta_explicit = set(self.meta.keys()) if mp.is_file() else set()
         self.if_f0 = int(self.meta.get("if_f0", 1)) == 1
         self.feat_dim = int(self.meta.get("feat_dim", 768))
         self.ic = int(self.meta.get("inter_channels", 192))
         self.tgt_sr = int(self.meta.get("tgt_sr", 48000))
         self.sin_dim = int(self.meta.get("sin_dim", 1))
+        self._input_names = None
         self.bucket_pad = bool(bucket_pad)
         if self.bucket_pad:
             self.log("[加速开关] ONNX 声码器定长桶补齐已开启（步长 200 帧=2.0 秒，输出裁回原长）")
@@ -427,7 +429,60 @@ class OnnxSynthRunner:
             so.inter_op_num_threads = 1
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             self._sess = ort.InferenceSession(self.onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
-            self.log(f"[加速后端] 已加载 ONNX Runtime CPU 合成器会话（线程 {self.threads}）")
+            self._input_names = [inp.name for inp in self._sess.get_inputs()]
+            # Adapt to imported external ONNX models whose signature differs from our exported graph:
+            # infer feat_dim from phone input static last dim, pitch presence, and NSF noise inputs.
+            for cand in ("phone", "x", "input"):
+                if cand in self._input_names:
+                    for inp in self._sess.get_inputs():
+                        if inp.name == cand and len(inp.shape) >= 2:
+                            ld = inp.shape[-1]
+                            if isinstance(ld, int) and ld in (256, 768):
+                                self.feat_dim = ld
+                                self.meta["feat_dim"] = ld
+                                if "version" not in self._meta_explicit:
+                                    self.meta["version"] = "v1" if ld == 256 else "v2"
+                    break
+            if "if_f0" not in self._meta_explicit or self.meta.get("imported_external"):
+                self.if_f0 = 1 if any(k in self._input_names for k in ("pitch", "nsff0", "pitchf", "pitch_int")) else 0
+                self.meta["if_f0"] = self.if_f0
+            if "sin_dim" not in self._meta_explicit:
+                self.sin_dim = 1 if ("sine_noise" in self._input_names or "rand_ini" in self._input_names) else 0
+                self.meta["sin_dim"] = self.sin_dim
+            self.log(f"[加速后端] 已加载 ONNX Runtime CPU 合成器会话（线程 {self.threads}，输入节点 {len(self._input_names)} 个，feat_dim={self.feat_dim}, if_f0={self.if_f0}, tgt_sr={self.tgt_sr}）")
+
+    def _build_local_feeds(self, feeds, pf, pff, phone, pitch, nsff0, lengths, sid_np, p):
+        """Map canonical tensors onto the exact input names declared by the loaded ONNX graph."""
+        if not self._input_names:
+            return feeds
+        pool = dict(feeds)
+        pool["x"] = pool["phone"]
+        pool["x_lengths"] = lengths
+        pool["input_lengths"] = lengths
+        pool["ds"] = sid_np
+        pool["spk"] = sid_np
+        pitch_keys = ("pitch", "pitch_int", "nsff0", "pitchf", "pitch_float", "f0")
+        if any(k in self._input_names for k in pitch_keys) and pf is None and pitch is not None and nsff0 is not None:
+            import numpy as np, torch as _t
+            T = p.shape[1]
+            pf = pitch.detach().cpu().numpy().astype(np.int64) if _t.is_tensor(pitch) else np.asarray(pitch, dtype=np.int64)
+            if pf.ndim == 1: pf = pf[None, ...]
+            pf = np.ascontiguousarray(pf[:, :T])
+            pff = nsff0.detach().cpu().numpy().astype(np.float32) if _t.is_tensor(nsff0) else np.asarray(nsff0, dtype=np.float32)
+            if pff.ndim == 1: pff = pff[None, ...]
+            pff = np.ascontiguousarray(pff[:, :T])
+        if pf is not None and pff is not None:
+            pool.setdefault("pitch", pf)
+            pool["pitch_int"] = pf
+            pool["pitchf"] = pff
+            pool["pitch_float"] = pff
+            pool.setdefault("nsff0", pff)
+            pool["f0"] = pff
+        out = {k: pool[k] for k in self._input_names if k in pool}
+        missing = [k for k in self._input_names if k not in out]
+        if missing:
+            raise RuntimeError(f"ONNX 合成器存在未适配的输入节点 {missing}（全部输入节点为 {self._input_names}）")
+        return out
 
     @staticmethod
     def _resolve_host_path(guest_path, host_shared_dir):
@@ -486,7 +541,8 @@ class OnnxSynthRunner:
             feeds["nsff0"] = np.ascontiguousarray(pff)
         with self._lock:
             if self._sess is not None:
-                out = self._sess.run(None, feeds)[0]
+                run_feeds = self._build_local_feeds(feeds, pf if self.if_f0 else None, pff if self.if_f0 else None, phone, pitch, nsff0, lengths, sid_np, p)
+                out = self._sess.run(None, run_feeds)[0]
             else:
                 out = self._client.run(feeds).reshape(1, 1, -1)
         if pad_frames > 0 and T_real > 0:

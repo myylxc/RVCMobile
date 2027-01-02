@@ -1,4 +1,17 @@
 ## v1.0.29（versionCode 30，2027-01-02）
+
+## v1.0.30（versionCode 31，2027-01-02）
+
+- **支持导入并运行 ONNX 音色模型与 ONNX 分离模型**：
+  - 「模型」页新增「导入 ONNX 音色模型」和「导入 ONNX 分离模型」两个入口（均支持单选/多选 `.onnx`、配套 `.json`/`.yaml` 配置及 `.zip/.7z/.rar/.tar` 压缩包；分离页的「导入模型」按钮也已支持 `.onnx` 与 `.yml/.json`）。
+  - **ONNX 音色模型（无需同名 `.pth`）**：自动放入 `onnx_models/`（自动排除 `hubert_` 特征编码器），显示在「AI翻唱」「实时变声方案 A」音色下拉框中（标 `[纯ONNX音色]`，值以 `onnx:` 开头）。
+    - 翻唱走官方 `VC` 推理流程（16k 重采样、HuBERT、F0、RMS/protect、分段试听与断点续推完整保留），挂载 `OnnxSynthRunner` 为声码器；自动适配外部官方导出签名（`phone/x`、`pitch/pitchf/nsff0`、`ds/sid` 等别名映射，自动忽略模型没有的 `noise` 输入），自动从会话输入推断 `feat_dim`（256=v1 / 768=v2）与 `if_f0`。无 `.pth` 时默认走 `onnx_cpu` 后端；若同名 `.pth` 也存在，外部导入标记 `imported_external` 保证重转脚本不会覆盖你的模型。
+    - 实时变声选择 `[纯ONNX音色]` 或方案 A 下自动使用导入的 `.onnx` 直接运行，无需先转 `.pth`。
+  - **ONNX 分离模型**：自动放入 `onnx_sep_models/`，加入「分离」页模型下拉框（标 `【ONNX 分离】`）。新增 `/opt/rvc/scripts/onnx_sep_tool.py`（基于离线环境已有的 `onnxruntime` + `torch`，不依赖未内置的 `audio-separator` 包）：
+    - 支持 **MDX 频谱 ONNX 模型**（4 通道 STFT 实虚部排布与 audio-separator 对齐、前 3 频 bin 清零、分块加窗重叠相加、残差轨 = 原曲 - 主输出 × compensate）；自动按输入形状读取 `dim_f`/`dim_t`，或从同名 `.yaml`/`.json`（兼容 UVR/audio-separator `mdx_dim_f_set`/`mdx_dim_t_set`/`n_fft` 等键）读取 `n_fft`/`hop_length`/`compensate`/`sample_rate`。
+    - 支持 **波形直进直出 ONNX 模型**（3D `[B, C, samples]` 或 2D 输入；支持单输出配互补残差两轨、多输出张量多轨、`[B, S, C, L]` 堆叠多轨；加窗重叠归一化防止音量起伏）。
+    - 输出格式支持 wav / flac / mp3 / m4a，保存后可逐轨试听、导出到指定位置或一键保存到系统音乐目录 `Music/RVCMobile`。
+
 - 标签栏顺序调整：按反馈把「分离」搬到「关于」前面（顺序：环境、AI翻唱、模型、完整WebUI、终端、实时变声、训练、分离、关于），并同步修正所有指向「关于」页（下载中心）的 `showTab` / `currentTab` 引用，功能本身不变。
 
 ## v1.0.28（versionCode 29，2027-01-02）

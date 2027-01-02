@@ -60,8 +60,8 @@ public class MainActivity extends Activity {
     private LinearLayout sepResultsBox;
     private List<JSONObject> sepModels = new ArrayList<>();
     private String sepInputStored = "", sepInputHost = "", sepInputDisp = "", sepResultsSig = "";
-    private final String[] sepTypeVals = {"", "bs_roformer", "mel_band_roformer", "vr", "htdemucs", "scnet", "bandit", "bandit_v2", "apollo", "demucs"};
-    private final String[] sepTypeLabels = {"自动识别（优先用目录/模型默认识别结果）", "bs_roformer", "mel_band_roformer", "vr", "htdemucs", "scnet", "bandit", "bandit_v2", "apollo", "demucs"};
+    private final String[] sepTypeVals = {"", "bs_roformer", "mel_band_roformer", "vr", "htdemucs", "scnet", "bandit", "bandit_v2", "apollo", "demucs", "mdx", "waveform"};
+    private final String[] sepTypeLabels = {"自动识别（优先用目录/模型默认识别结果）", "bs_roformer", "mel_band_roformer", "vr", "htdemucs", "scnet", "bandit", "bandit_v2", "apollo", "demucs", "ONNX MDX 频谱分离（自动识别输入维度）", "ONNX 波形直进直出分离"};
     private final Runnable sepTicker = new Runnable() {
         @Override public void run() {
             if (isFinishing()) return;
@@ -92,7 +92,8 @@ public class MainActivity extends Activity {
     private static final int REQ_AUDIO = 101, REQ_MODEL = 102, REQ_EXPORT = 103, REQ_ACCOMP = 106;
     private static final int REQ_ORT_ENGINE_ZIP = 110, REQ_QNN_SDK_ZIP = 111, REQ_RT_PERM = 112;
     private static final int REQ_TRAIN_AUDIO = 120, REQ_TRAIN_ZIP = 121;
-    private static final int REQ_SEP_AUDIO = 122;
+    private static final int REQ_SEP_AUDIO = 122, REQ_MODEL_SEP = 123, REQ_MODEL_ONNX_VOICE = 124;
+    private String[] voiceChoiceLabels = new String[0], voiceChoiceVals = new String[0];
     private String synthBackend = "pytorch";
     private String rtSelectedPth = "";
     private final int[] rtPitch = {0}, rtFormant = {0}, rtBlockMs = {160};
@@ -376,25 +377,26 @@ public class MainActivity extends Activity {
         c1.addView(audioLabel);
 
         LinearLayout mr = Ui.row(this);
+        refreshVoiceChoices();
         modelSpinner = new Spinner(this);
-        List<String> names = new ArrayList<>();
-        for (File f : modelFiles) names.add(f.getName());
-        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, names.isEmpty() ? java.util.Collections.singletonList("（无音色模型，点右侧导入）") : names);
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, voiceChoiceLabels.length > 0 ? voiceChoiceLabels : new String[]{"（无音色模型，可导入 .pth 或纯 .onnx）"});
         ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         modelSpinner.setAdapter(ad);
+        modelSpinner.setContentDescription("选择音色模型（.pth 或导入的纯 ONNX 音色模型）");
         mr.addView(modelSpinner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button importBtn = Ui.button(this, "导入音色", Ui.GREEN);
-        importBtn.setOnClickListener(v -> pickModelFiles());
+        importBtn.setContentDescription("导入音色模型（支持 .pth、.index、ONNX 音色模型及压缩包）");
+        importBtn.setOnClickListener(v -> pickModelFiles(REQ_MODEL));
         mr.addView(importBtn);
         c1.addView(mr);
         modelSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                if (modelFiles.length > 0 && pos >= 0 && pos < modelFiles.length) selectedModel = modelFiles[pos].getName();
+                if (voiceChoiceVals.length > 0 && pos >= 0 && pos < voiceChoiceVals.length) selectedModel = voiceChoiceVals[pos];
             }
             public void onNothingSelected(android.widget.AdapterView<?> p) {}
         });
-        if (modelFiles.length > 0) selectedModel = modelFiles[0].getName();
-        c1.addView(Ui.text(this, "导入后可将 .pth 放入 assets/weights、.index 放入 assets/indices（本应用自动放置）。没有对应索引时把索引混合率设为 0。", 12, Ui.MUTED));
+        if (voiceChoiceVals.length > 0) selectedModel = voiceChoiceVals[0];
+        c1.addView(Ui.text(this, "支持导入 .pth 音色或纯 .onnx 音色合成模型（纯 ONNX 模型自动走 ONNX 声码器，无需 .pth；索引对纯 ONNX 模型不适用，开启索引失败会自动按索引率 0 重试）。没有对应索引时把索引混合率设为 0。", 12, Ui.MUTED));
         col.addView(c1);
 
         LinearLayout c2 = Ui.card(this);
@@ -530,7 +532,7 @@ public class MainActivity extends Activity {
         addBtn(col, "开始生成 AI 翻唱", Ui.GREEN, () -> {
             if (engine == null) return;
             if (audioUri.isEmpty()) { toast("请先选择歌曲音频"); return; }
-            if (modelFiles.length == 0) { toast("请先导入一个 RVC 音色 .pth 文件"); showTab(2); return; }
+            if (voiceChoiceVals.length == 0) { toast("请先导入一个音色模型（.pth 或纯 .onnx）"); showTab(2); return; }
             segDirOverride = "";
             Map<String, Object> p = new HashMap<>();
             p.put("audioUri", audioUri); p.put("audioName", audioName); p.put("model", selectedModel);
@@ -798,6 +800,22 @@ public class MainActivity extends Activity {
         col.addView(listCard);
 
         LinearLayout cOnnx = Ui.card(this);
+        cOnnx.addView(Ui.title(this, "导入外部 ONNX 模型 / ONNX 合成器转换"));
+        cOnnx.addView(Ui.text(this, "支持直接导入别人导好的 RVC 合成器 .onnx（无需同名 .pth 即可翻唱和实时方案 A 变声），以及导入 MDX / 波形类分离模型 .onnx（放到「分离」页使用）。外部音色 ONNX 若按官方签名（phone/pitch/pitchf/sid）导出可直接适配；音色对应默认 tgt_sr=48000，如模型采样率/元数据不同请连同 <模型名>.onnx.json 一起导入。", 12, Ui.MUTED));
+        fullBtn(cOnnx, "导入 ONNX 音色模型（用于 AI翻唱 / 实时变声）", Ui.GREEN, () -> {
+            prefs().edit().putInt("lastOnnxImportTarget", 0).apply();
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("*/*");
+            it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(it, REQ_MODEL_ONNX_VOICE);
+        });
+        fullBtn(cOnnx, "导入 ONNX 分离模型（跳转到「分离」页使用）", Ui.ACCENT, () -> {
+            prefs().edit().putInt("lastOnnxImportTarget", REQ_MODEL_SEP).apply();
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("*/*");
+            it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(it, REQ_MODEL_ONNX_VOICE);
+        });
         cOnnx.addView(Ui.title(this, "ONNX 合成器模型转换（.pth → 合成器 .onnx）"));
         cOnnx.addView(Ui.text(this, "把官方 RVC 声码器（net_g.infer 全分支）导出为动态长度 ONNX 图。已处理相对位置注意力的定长追踪问题，并用显式噪声输入替代随机算子（更适合 NPU/QNN 图编译）；实测输出与官方 .pth 推理误差约 1e-7（纯浮点舍入级）。\n支持 v1/v2、带 F0 与 nono 模型；手机端直接导出，无需联网安装 onnx 包（使用 PyTorch 内置导出 + ORT 自检）。导出文件保存在 onnx_models/ 目录，供 AI翻唱的 ONNX 后端与实时变声 A 模式使用。", 12, Ui.MUTED));
         refreshModels();
@@ -1142,23 +1160,22 @@ public class MainActivity extends Activity {
         rtModeSpinner.setContentDescription("选择实时变声方案 A 或方案 B");
         c1.addView(rtModeSpinner);
 
-        String[] names = new String[modelFiles.length];
-        for (int i = 0; i < modelFiles.length; i++) names[i] = modelFiles[i].getName();
+        refreshVoiceChoices();
         rtModelSpinner = new Spinner(this);
-        ArrayAdapter<String> aAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, modelFiles.length > 0 ? names : new String[]{"（暂无 .pth，请先去模型页导入）"});
+        ArrayAdapter<String> aAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, voiceChoiceLabels.length > 0 ? voiceChoiceLabels : new String[]{"（暂无音色模型，请先去模型页导入 .pth 或 .onnx）"});
         aAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         rtModelSpinner.setAdapter(aAd);
-        rtModelSpinner.setContentDescription("方案 A 使用的音色模型（选择 .pth）");
+        rtModelSpinner.setContentDescription("方案 A 使用的音色模型（支持 .pth 或导入的纯 ONNX 模型）");
         int selM = 0;
-        for (int i = 0; i < names.length; i++) if (names[i].equals(rtSelectedPth)) selM = i;
+        for (int i = 0; i < voiceChoiceLabels.length; i++) if (voiceChoiceLabels[i].equals(rtSelectedPth) || voiceChoiceVals[i].equals(rtSelectedPth)) selM = i;
         rtModelSpinner.setSelection(selM);
         rtModelSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                if (modelFiles.length > 0 && pos >= 0 && pos < modelFiles.length) rtSelectedPth = modelFiles[pos].getName();
+                if (voiceChoiceVals.length > 0 && pos >= 0 && pos < voiceChoiceVals.length) rtSelectedPth = voiceChoiceVals[pos];
             }
             public void onNothingSelected(android.widget.AdapterView<?> p) {}
         });
-        c1.addView(Ui.text(this, "音色模型（方案 A 使用；若尚未转 ONNX 开始时会自动先转换）", 13, Ui.MUTED));
+        c1.addView(Ui.text(this, "音色模型（方案 A 使用；.pth 会自动转 ONNX 并带缓存，导入的纯 ONNX 音色直接使用无需转换）", 13, Ui.MUTED));
         c1.addView(rtModelSpinner);
 
         rtBackendSpinner = new Spinner(this);
@@ -1357,7 +1374,7 @@ public class MainActivity extends Activity {
         }
         boolean isOnnxMode = rtModeSpinner != null && rtModeSpinner.getSelectedItemPosition() == 1;
         if (isOnnxMode) {
-            if (modelFiles.length == 0) { toast("方案 A 需要先导入一个 .pth 音色模型"); showTab(2); return; }
+            if (voiceChoiceVals.length == 0) { toast("方案 A 需要先导入一个音色模型（.pth 或纯 .onnx）"); showTab(2); return; }
         }
         int pitchS = rtPitch[0], formantS = rtFormant[0], blockMs = rtBlockMs[0];
         int modePos = rtModeSpinner != null ? rtModeSpinner.getSelectedItemPosition() : 0;
@@ -1370,8 +1387,9 @@ public class MainActivity extends Activity {
 
         Intent it = new Intent(this, RealtimeVoiceService.class);
         it.setAction(RealtimeVoiceService.ACTION_START);
-        it.putExtra("mode", modePos == 1 ? "onnx" : "dsp");
-        it.putExtra("pthName", modelFiles.length > 0 && rtModelSpinner.getSelectedItemPosition() >= 0 && rtModelSpinner.getSelectedItemPosition() < modelFiles.length ? modelFiles[rtModelSpinner.getSelectedItemPosition()].getName() : "");
+        boolean pickPureOnnx = voiceChoiceVals.length > 0 && rtModelSpinner != null && rtModelSpinner.getSelectedItemPosition() >= 0 && rtModelSpinner.getSelectedItemPosition() < voiceChoiceVals.length && voiceChoiceVals[rtModelSpinner.getSelectedItemPosition()].startsWith("onnx:");
+        it.putExtra("mode", (modePos == 1 || pickPureOnnx) ? "onnx" : "dsp");
+        it.putExtra("pthName", voiceChoiceVals.length > 0 && rtModelSpinner != null && rtModelSpinner.getSelectedItemPosition() >= 0 && rtModelSpinner.getSelectedItemPosition() < voiceChoiceVals.length ? voiceChoiceVals[rtModelSpinner.getSelectedItemPosition()] : "");
         it.putExtra("backend", backend);
         it.putExtra("pitchSemi", pitchS);
         it.putExtra("formantSemi", formantS);
@@ -1493,7 +1511,9 @@ public class MainActivity extends Activity {
 
         LinearLayout r2 = Ui.row(this);
         Button impB = Ui.button(this, "导入分离模型(.ckpt/.th/.yaml/压缩包)", Ui.GREEN);
-        impB.setOnClickListener(v -> { toast("可多选：同时勾选 .ckpt 和同名 .yaml 一起导入；压缩包请用 zip/7z/rar 格式"); pickModelFiles(); });
+        impB.setText("导入分离模型（.ckpt/.th/.onnx）");
+        impB.setContentDescription("导入 PyTorch 分离模型 ckpt/th 或 ONNX 分离模型 onnx，可多选配套 yaml/json 配置文件或压缩包");
+        impB.setOnClickListener(v -> { toast("可导入 .ckpt/.th 或 .onnx；ONNX 可同时多选同名 .yaml/.json 参数配置；支持 zip/7z/rar 压缩包"); pickModelFiles(REQ_MODEL_SEP); });
         r2.addView(impB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
         LinearLayout r2b = Ui.row(this);
         Button refB = Ui.button(this, "刷新模型列表", Color.parseColor("#25304A"));
@@ -1603,6 +1623,17 @@ public class MainActivity extends Activity {
         if (sepModelInfoTv == null) return;
         JSONObject m = currentSepModel();
         if (m == null) { sepModelInfoTv.setText("暂无模型信息"); return; }
+        if ("onnx".equals(m.optString("engine", "pymss"))) {
+            String onnxPath = engine != null ? new File(engine.getOnnxSepModelsDir(), m.optString("onnx", "")).getAbsolutePath() : "";
+            boolean ok = !onnxPath.isEmpty() && new File(onnxPath).isFile();
+            StringBuilder osb = new StringBuilder();
+            osb.append("ONNX 分离模型：").append(m.optString("onnx", "")).append(ok ? "（已就绪）" : "（未找到文件）").append("\n");
+            osb.append("类型识别：").append(sepTypeSpin != null && sepTypeSpin.getSelectedItemPosition() >= 0 && "mdx".equals(sepTypeVals[sepTypeSpin.getSelectedItemPosition()]) ? "手动指定 MDX 频谱模型" : (sepTypeSpin != null && sepTypeSpin.getSelectedItemPosition() >= 0 && "waveform".equals(sepTypeVals[sepTypeSpin.getSelectedItemPosition()]) ? "手动指定波形直出模型" : "自动按 ONNX 输入形状识别（4D 频谱=MDX，3D/2D 音频=波形模型）")).append("\n");
+            osb.append("音轨输出：MDX 模型导出「主输出」与「残差伴奏/人声」两轨（文件名含 Inst 时主输出判为伴奏，否则判为人声，残差自动互补）；波形多输出模型按模型输出音轨逐轨保存。\n");
+            osb.append("旁车参数（可选）：若同时导入同名 .yaml / .json（放在模型同目录），自动读取 n_fft/dim_f/dim_t/hop_length/compensate/sample_rate 等参数。");
+            sepModelInfoTv.setText(osb.toString());
+            return;
+        }
         String dir = engine != null ? new File(new File(getFilesDir(), "rvc-rootfs/opt/rvc/RVC"), "assets/pymss_weights").getAbsolutePath() : "";
         boolean ckOk = !dir.isEmpty() && new File(dir, m.optString("ckpt", "")).isFile();
         String y = m.optString("yaml", "");
@@ -1720,12 +1751,30 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void pickModelFiles() {
+    private static void logSafe(String s) { android.util.Log.i("RVCMobileImport", s == null ? "" : s); }
+
+    private void pickModelFiles() { pickModelFiles(REQ_MODEL); }
+
+    private void pickModelFiles(int reqCode) {
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         it.addCategory(Intent.CATEGORY_OPENABLE);
         it.setType("*/*");
         it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        startActivityForResult(it, REQ_MODEL);
+        startActivityForResult(it, reqCode);
+    }
+
+    private void refreshVoiceChoices() {
+        refreshModels();
+        List<String> lbls = new ArrayList<>(), vals = new ArrayList<>();
+        for (File f : modelFiles) { vals.add(f.getName()); lbls.add(f.getName()); }
+        if (engine != null) {
+            for (String onnxN : engine.listOnnxVoiceModels()) {
+                vals.add("onnx:" + onnxN);
+                lbls.add("[纯ONNX音色] " + onnxN);
+            }
+        }
+        voiceChoiceLabels = lbls.toArray(new String[0]);
+        voiceChoiceVals = vals.toArray(new String[0]);
     }
 
     private void playLastOutput() {
@@ -1840,20 +1889,53 @@ public class MainActivity extends Activity {
                     }
                 }).start();
             }
-        } else if (requestCode == REQ_MODEL && engine != null) {
+        } else if ((requestCode == REQ_MODEL || requestCode == REQ_MODEL_SEP || requestCode == REQ_MODEL_ONNX_VOICE) && engine != null) {
             final List<Uri> uris = new ArrayList<>();
             if (data.getClipData() != null) {
                 for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
             } else if (data.getData() != null) uris.add(data.getData());
+            final String impKind;
+            final boolean goSepTab;
+            if (requestCode == REQ_MODEL_SEP) {
+                impKind = "sep";
+                goSepTab = true;
+            } else if (requestCode == REQ_MODEL_ONNX_VOICE) {
+                int target = prefs().getInt("lastOnnxImportTarget", 0);
+                prefs().edit().putInt("lastOnnxImportTarget", 0).apply();
+                if (target == REQ_MODEL_SEP) { impKind = "sep"; goSepTab = true; }
+                else { impKind = "voice"; goSepTab = false; }
+            } else {
+                impKind = "voice";
+                goSepTab = false;
+            }
             toast("开始导入 " + uris.size() + " 个文件…");
             new Thread(() -> {
+                int okCnt = 0, failCnt = 0;
                 for (Uri u : uris) {
                     try {
                         try { getContentResolver().takePersistableUriPermission(u, data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Throwable ignored) {}
-                        engine.importUri(u, engine.queryDisplayName(u));
-                    } catch (Throwable t) { engine.log("导入失败：" + t.getMessage()); }
+                        String res = engine.importUri(u, engine.queryDisplayName(u), impKind);
+                        okCnt++;
+                        logSafe(res);
+                    } catch (Throwable t) {
+                        failCnt++;
+                        engine.log("导入失败：" + t.getMessage());
+                        main.post(() -> toast("导入失败：" + String.valueOf(t.getMessage())));
+                    }
                 }
-                main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); else if (currentTab == 7) { refreshSepModels(null); toast("分离模型列表已刷新"); } });
+                final int okF = okCnt, failF = failCnt;
+                main.post(() -> {
+                    refreshModels();
+                    if (goSepTab) {
+                        if (currentTab != 7) showTab(7);
+                        else { refreshSepModels(null); toast("分离模型列表已刷新"); }
+                    } else if (currentTab == 2 || currentTab == 0) {
+                        showTab(2);
+                    } else {
+                        refreshModels();
+                    }
+                    toast("导入完成：" + okF + " 个成功" + (failF > 0 ? ("，" + failF + " 个失败（详情见日志）") : ""));
+                });
             }).start();
         } else if (requestCode == REQ_TRAIN_AUDIO || requestCode == REQ_TRAIN_ZIP) {
             final List<Uri> uris = new ArrayList<>();
@@ -1973,7 +2055,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.29"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.30"; }
     }
 
     private long currentVersionCode() {

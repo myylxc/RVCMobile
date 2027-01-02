@@ -1060,10 +1060,24 @@ public class EngineService extends Service {
 
                 int hostOrtPort = 0;
                 String hostOrtToken = "";
+                String pureOnnxFile = "";
+                String modelGuestArg = model;
+                if (model != null && model.startsWith("onnx:")) {
+                    pureOnnxFile = new File(model.substring(5)).getName();
+                    modelGuestArg = "/mnt/rvc/onnx_models/" + pureOnnxFile;
+                    File pf = new File(getOnnxModelsDir(), pureOnnxFile);
+                    if (!pf.isFile()) throw new IOException("纯 ONNX 音色模型不存在：" + pureOnnxFile + "（请在「模型」页重新导入该 ONNX 音色）");
+                    if ("pytorch".equals(synthBackend)) {
+                        synthBackend = "onnx_cpu";
+                        log("[纯ONNX音色] 音色本体就是 ONNX 模型（" + pureOnnxFile + "），已自动将声码器后端切为 ONNX CPU。");
+                    }
+                }
+                final String modelArgFinal = modelGuestArg;
                 String onnxGuestPath = "";
-                if (!"pytorch".equals(synthBackend)) {
-                    log("声码器后端：" + synthBackend + "，正在检查/导出 ONNX 合成器（哈希一致则秒过）…");
-                    File onnxFile = ensureOnnxModelForPth(model);
+                if (!"pytorch".equals(synthBackend) || pureOnnxFile.length() > 0) {
+                    if (pureOnnxFile.length() > 0 && synthBackend.equals("onnx_cpu")) log("纯 ONNX 音色声码器：" + synthBackend + "（" + pureOnnxFile + "）");
+                    else log("声码器后端：" + synthBackend + "，正在检查/导出 ONNX 合成器（哈希一致则秒过）…");
+                    File onnxFile = pureOnnxFile.length() > 0 ? new File(getOnnxModelsDir(), pureOnnxFile) : ensureOnnxModelForPth(model);
                     if (onnxFile == null || !onnxFile.isFile()) throw new IOException("ONNX 合成器转换失败，已停止本次任务（可改回官方 PyTorch 后端重试）");
                     onnxGuestPath = "/mnt/rvc/onnx_models/" + onnxFile.getName();
                     if ("onnx_qnn".equals(synthBackend) || "onnx_nnapi".equals(synthBackend)) {
@@ -1090,7 +1104,8 @@ public class EngineService extends Service {
                     if ("v1".equals(hubOnnxVersionPref)) hubVer = "v1";
                     else if ("v2".equals(hubOnnxVersionPref)) hubVer = "v2";
                     else {
-                        JSONObject synMeta = readJsonFile(new File(onnxFileForPthName(model).getAbsolutePath() + ".json"));
+                        File metaOnnxRef = pureOnnxFile.length() > 0 ? new File(getOnnxModelsDir(), pureOnnxFile) : onnxFileForPthName(model);
+                        JSONObject synMeta = readJsonFile(new File(metaOnnxRef.getAbsolutePath() + ".json"));
                         hubVer = (synMeta != null && synMeta.optInt("feat_dim", 768) == 256) ? "v1" : "v2";
                     }
                     log("[加速开关] HuBERT ONNX 特征提取：开启（版本 " + hubVer + "，桥后端 " + hubertOnnxBackend + "）；正在检查/导出 HuBERT ONNX（哈希一致秒过）…");
@@ -1112,7 +1127,7 @@ public class EngineService extends Service {
                 List<String> guest = new ArrayList<>();
                 guest.add("/opt/conda/envs/rvc/bin/python"); guest.add("-u"); guest.add("/opt/rvc/scripts/cover_pipeline.py");
                 guest.add("--input"); guest.add("/mnt/rvc/inputs/" + inName);
-                guest.add("--model"); guest.add(model);
+                guest.add("--model"); guest.add(modelArgFinal);
                 guest.add("--pitch"); guest.add(String.valueOf(params.getOrDefault("pitch", 0)));
                 guest.add("--index-rate"); guest.add(String.valueOf(params.getOrDefault("indexRate", 0.3f)));
                 guest.add("--rms-mix-rate"); guest.add(String.valueOf(params.getOrDefault("rmsMix", 1.0f)));
@@ -1328,7 +1343,30 @@ public class EngineService extends Service {
                 }
             }
         } catch (Throwable ignored) {}
-        return out;
+                // Imported ONNX separation models (stored in sharedDir/onnx_sep_models)
+        File[] onx = getOnnxSepModelsDir().listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".onnx"));
+        if (onx != null) {
+            java.util.Arrays.sort(onx, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (File f : onx) {
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("key", "onnx:" + f.getName());
+                    o.put("tag", "ONNX 分离");
+                    o.put("label", f.getName());
+                    o.put("engine", "onnx");
+                    o.put("onnx", f.getName());
+                    o.put("ckpt", "onnx:" + f.getName());
+                    o.put("yaml", "");
+                    o.put("modelType", "onnx");
+                    o.put("overlap", 0);
+                    o.put("batch", 1);
+                    o.put("size", f.length());
+                    o.put("installed", true);
+                    out.add(o);
+                } catch (Throwable ignored) {}
+            }
+        }
+return out;
     }
 
     public List<String> listSeparationYamls() {
@@ -1350,21 +1388,29 @@ public class EngineService extends Service {
         if (sepBusy) { log("已有分离任务在运行"); return; }
         if (isBusy()) { log("其他主任务运行中：" + getBusyLabel() + "，请先完成或停止后再分离"); return; }
         File inFile = new File(new File(sharedDir, "inputs"), new File(inputStoredName).getName());
+        final boolean isOnnxSep = modelOpt != null && "onnx".equals(modelOpt.optString("engine", "pymss"));
         String ckptName = modelOpt != null ? new File(modelOpt.optString("ckpt", "")).getName() : "";
         String yamlName = modelOpt != null ? new File(modelOpt.optString("yaml", "")).getName() : "";
-        File pyFile = new File(rootfs, "opt/rvc/scripts/separate_tool.py");
+        final String onnxSepName = modelOpt != null ? new File(modelOpt.optString("onnx", "")).getName() : "";
+        File pyFile = new File(rootfs, isOnnxSep ? "opt/rvc/scripts/onnx_sep_tool.py" : "opt/rvc/scripts/separate_tool.py");
         File pyBin = new File(rootfs, "opt/conda/envs/rvc/bin/python");
         if (!inFile.isFile()) { sepStatus = "分离失败：找不到所选输入音频，请重新选择音频。"; log(sepStatus); notifyChanged(); return; }
-        if (ckptName.isEmpty() || !new File(new File(rvcDir, "assets/pymss_weights"), ckptName).isFile()) {
-            sepStatus = "分离失败：模型权重不存在，请先导入 .ckpt 权重或先完成离线初始化。"; log(sepStatus); notifyChanged(); return;
-        }
-        if (yamlName.isEmpty() || !new File(new File(rvcDir, "assets/pymss_weights"), yamlName).isFile()) {
-            sepStatus = "分离失败：未配对 .yaml 配置。请为「" + ckptName + "」点「手动配对 .yaml」或先导入配套配置文件。"; log(sepStatus); notifyChanged(); return;
+        if (isOnnxSep) {
+            if (onnxSepName.isEmpty() || !new File(getOnnxSepModelsDir(), onnxSepName).isFile()) {
+                sepStatus = "分离失败：ONNX 分离模型不存在，请先点「导入模型」导入 .onnx 分离模型。"; log(sepStatus); notifyChanged(); return;
+            }
+        } else {
+            if (ckptName.isEmpty() || !new File(new File(rvcDir, "assets/pymss_weights"), ckptName).isFile()) {
+                sepStatus = "分离失败：模型权重不存在，请先导入 .ckpt 权重或先完成离线初始化。"; log(sepStatus); notifyChanged(); return;
+            }
+            if (yamlName.isEmpty() || !new File(new File(rvcDir, "assets/pymss_weights"), yamlName).isFile()) {
+                sepStatus = "分离失败：未配对 .yaml 配置。请为「" + ckptName + "」点「手动配对 .yaml」或先导入配套配置文件。"; log(sepStatus); notifyChanged(); return;
+            }
         }
         if (!pyBin.isFile()) { sepStatus = "分离失败：离线 Python 环境尚未就绪，请先去「环境」页完成离线初始化。"; log(sepStatus); notifyChanged(); return; }
 
         syncRuntimeScripts();
-        if (!pyFile.isFile()) { sepStatus = "分离失败：分离脚本未同步到环境（/opt/rvc/scripts/separate_tool.py 缺失）。"; log(sepStatus); notifyChanged(); return; }
+        if (!pyFile.isFile()) { sepStatus = "分离失败：分离脚本未同步到环境（/opt/rvc/scripts/ 下脚本缺失）。"; log(sepStatus); notifyChanged(); return; }
 
         sepBusy = true;
         sepCancel = false;
@@ -1394,25 +1440,39 @@ public class EngineService extends Service {
             try {
                 String weightsGuest = "/opt/rvc/RVC/assets/pymss_weights/";
                 List<String> guest = new ArrayList<>();
-                java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/separate_tool.py",
-                        "--input", "/mnt/rvc/inputs/" + inName,
-                        "--ckpt", weightsGuest + ckF,
-                        "--yaml", weightsGuest + yF,
-                        "--model-type", mt,
-                        "--out-dir", guestOut,
-                        "--format", fmt,
-                        "--name-prefix", basePrefix,
-                        "--overlap-size", String.valueOf(overlap),
-                        "--batch-size", String.valueOf(batch),
-                        "--threads", String.valueOf(th),
-                        "--result-json", guestOut + "/result.json");
+                if (isOnnxSep) {
+                    String fam = ("mdx".equals(modelTypeOverride) || "waveform".equals(modelTypeOverride)) ? modelTypeOverride : "auto";
+                    java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/onnx_sep_tool.py",
+                            "--input", "/mnt/rvc/inputs/" + inName,
+                            "--onnx", "/mnt/rvc/onnx_sep_models/" + onnxSepName,
+                            "--family", fam,
+                            "--out-dir", guestOut,
+                            "--format", fmt,
+                            "--name-prefix", basePrefix,
+                            "--overlap", String.valueOf(overlap > 0 ? overlap : 0.25),
+                            "--threads", String.valueOf(th),
+                            "--result-json", guestOut + "/result.json");
+                } else {
+                    java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/separate_tool.py",
+                            "--input", "/mnt/rvc/inputs/" + inName,
+                            "--ckpt", weightsGuest + ckF,
+                            "--yaml", weightsGuest + yF,
+                            "--model-type", mt,
+                            "--out-dir", guestOut,
+                            "--format", fmt,
+                            "--name-prefix", basePrefix,
+                            "--overlap-size", String.valueOf(overlap),
+                            "--batch-size", String.valueOf(batch),
+                            "--threads", String.valueOf(th),
+                            "--result-json", guestOut + "/result.json");
+                }
                 ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
                 pb.directory(hostOutDir);
                 pb.redirectErrorStream(true);
                 pb.environment().putAll(prootOuterEnv());
                 p = pb.start();
                 sepProcess = p;
-                log("开始独立分离：模型=" + ckF + "，配置=" + yF);
+                log("开始独立分离：模型=" + (isOnnxSep ? onnxSepName + "（ONNX）" : ckF + "，配置=" + yF));
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = br.readLine()) != null) {
@@ -1689,7 +1749,7 @@ public class EngineService extends Service {
         };
     }
 
-    private boolean importZipModelsViaJava(Uri uri, StringBuilder sb) {
+    private boolean importZipModelsViaJava(Uri uri, StringBuilder sb, String kind) {
         try (InputStream raw = getContentResolver().openInputStream(uri); ZipInputStream z = new ZipInputStream(raw)) {
             if (raw == null) return false;
             ZipEntry e; int count = 0;
@@ -1700,14 +1760,12 @@ public class EngineService extends Service {
                 String base = new File(entryPath).getName();
                 if (base.startsWith(".")) continue;
                 String bl = base.toLowerCase(Locale.ROOT);
-                File destDir = null;
-                if (bl.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
-                else if (bl.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
-                else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml") || bl.endsWith(".th")) destDir = new File(rvcDir, "assets/pymss_weights");
+                File destDir = importDestDirFor(bl, kind);
                 if (destDir != null) {
                     destDir.mkdirs();
                     File outF = new File(destDir, safeName(base));
                     copyToFile(z, outF);
+                    afterImportPlaced(outF, kind);
                     count++;
                 }
             }
@@ -1722,15 +1780,25 @@ public class EngineService extends Service {
         }
     }
 
-    /** Imports .pth / .index / .ckpt / .yaml directly, .zip via Java first, and .7z/.rar/.tar* via sandboxed 7-Zip. */
+    /** Imports .pth/.index/.ckpt/.yaml/.th/.onnx/.json directly or from archives, routed by kind ("voice"/"sep"/"auto"). */
     public String importUri(Uri uri, String fallbackName) throws Exception {
+        return importUri(uri, fallbackName, "auto");
+    }
+
+    /**
+     * kind = "voice": .onnx stored into voice onnx_models/ (AI cover + realtime mode A)
+     * kind = "sep":   .onnx and .yaml/.json configs stored into onnx_sep_models/ (also mirrored to pymss_weights for yaml)
+     * kind = "auto":  .onnx defaults to voice onnx_models/ (legacy entry point behavior)
+     */
+    public String importUri(Uri uri, String fallbackName, String kind) throws Exception {
+        String k = kind == null ? "auto" : kind;
         String name = fallbackName;
         if (name == null || name.isEmpty()) name = queryDisplayName(uri);
         name = safeName(name);
         String lower = name.toLowerCase(Locale.ROOT);
         StringBuilder sb = new StringBuilder();
         if (lower.endsWith(".zip")) {
-            if (importZipModelsViaJava(uri, sb)) {
+            if (importZipModelsViaJava(uri, sb, k)) {
                 log(sb.toString());
                 notifyChanged();
                 return sb.toString();
@@ -1746,39 +1814,96 @@ public class EngineService extends Service {
                     String bn = f.getName();
                     if (bn.startsWith(".")) continue;
                     String bl = bn.toLowerCase(Locale.ROOT);
-                    File destDir = null;
-                    if (bl.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
-                    else if (bl.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
-                    else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml") || bl.endsWith(".th")) destDir = new File(rvcDir, "assets/pymss_weights");
+                    File destDir = importDestDirFor(bl, k);
                     if (destDir != null) {
                         destDir.mkdirs();
                         File outF = new File(destDir, safeName(bn));
                         copyToFile(new FileInputStream(f), outF);
+                        afterImportPlaced(outF, k);
                         count++;
                     }
                 }
-                if (count == 0) throw new IOException("压缩包解压成功（" + oc.via + "），但里面没有找到 .pth / .index / .ckpt / .yaml 模型文件（请确认包内文件格式）");
-                sb.append("已从压缩包「").append(name).append("」导入 ").append(count).append(" 个模型/索引/权重文件（").append(oc.via).append("解压，自动分类放入对应目录）");
+                if (count == 0) throw new IOException("压缩包解压成功（" + oc.via + "），但里面没有找到 .pth / .index / .ckpt / .yaml / .onnx 等模型文件");
+                sb.append("已从压缩包「").append(name).append("」导入 ").append(count).append(" 个模型/配置/索引文件（").append(oc.via).append("解压，自动分类放入对应目录）");
             } finally {
                 if (oc.tmpRoot != null) ArchiveExtractor.deleteTreeQuietly(oc.tmpRoot);
             }
         } else {
-            File destDir;
-            if (lower.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
-            else if (lower.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
-            else if (lower.endsWith(".ckpt") || lower.endsWith(".yaml") || lower.endsWith(".th")) destDir = new File(rvcDir, "assets/pymss_weights");
-            else throw new IOException("仅支持导入 .pth、.index、.ckpt、.yaml 单文件，或包含它们的压缩包（.7z / .zip / .rar / .tar / .tar.gz / .tar.xz / .tar.bz2 等）");
+            File destDir = importDestDirFor(lower, k);
+            if (destDir == null) {
+                throw new IOException("不支持的文件类型：" + name + "（支持 .pth / .index / .ckpt / .th / .yaml / .onnx / .json 单文件，或包含它们的 .7z / .zip / .rar / .tar 等压缩包）");
+            }
             destDir.mkdirs();
             File outF = new File(destDir, name);
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new IOException("无法读取所选文件");
                 copyToFile(in, outF);
             }
-            sb.append("已导入：").append(outF.getName()).append("（").append(outF.length() / 1048576).append(" MB）");
+            afterImportPlaced(outF, k);
+            sb.append("已导入：").append(outF.getName()).append("（").append(outF.length() / 1048576).append(" MB）→ ").append(outF.getParentFile().getName());
         }
         log(sb.toString());
         notifyChanged();
         return sb.toString();
+    }
+
+    private File importDestDirFor(String bl, String kind) {
+        boolean sep = "sep".equals(kind);
+        if (bl.endsWith(".pth")) return new File(rvcDir, "assets/weights");
+        if (bl.endsWith(".index")) return new File(rvcDir, "assets/indices");
+        if (bl.endsWith(".ckpt") || bl.endsWith(".th")) return new File(rvcDir, "assets/pymss_weights");
+        if (bl.endsWith(".onnx")) return sep ? getOnnxSepModelsDir() : getOnnxModelsDir();
+        if (bl.endsWith(".yaml") || bl.endsWith(".yml")) return sep ? getOnnxSepModelsDir() : new File(rvcDir, "assets/pymss_weights");
+        if (bl.endsWith(".json")) return sep ? getOnnxSepModelsDir() : getOnnxModelsDir();
+        return null;
+    }
+
+    /** Post-placement: mirror sep yaml configs for both PyMSS & ONNX; mark voice ONNX as external so .pth hash re-export never overwrites it. */
+    private void afterImportPlaced(File outF, String kind) {
+        try {
+            String bn = outF.getName();
+            String bl = bn.toLowerCase(Locale.ROOT);
+            boolean sep = "sep".equals(kind);
+            if (bl.endsWith(".yaml") || bl.endsWith(".yml")) {
+                if (sep) {
+                    File mirror = new File(new File(rvcDir, "assets/pymss_weights"), bn);
+                    if (!mirror.exists()) copyLocalFile(outF, mirror);
+                } else {
+                    File mirror = new File(getOnnxSepModelsDir(), bn);
+                    if (!mirror.exists()) copyLocalFile(outF, mirror);
+                }
+            }
+            if (bl.endsWith(".onnx") && outF.getParentFile().getCanonicalPath().equals(getOnnxModelsDir().getCanonicalPath())) {
+                File side = new File(outF.getAbsolutePath() + ".json");
+                if (!side.isFile()) {
+                    JSONObject m = new JSONObject();
+                    m.put("imported_external", true);
+                    m.put("source", "external_import");
+                    writeSmallText(side, m.toString());
+                } else {
+                    try {
+                        JSONObject m = new JSONObject(readFileText(side));
+                        m.put("imported_external", true);
+                        writeSmallText(side, m.toString());
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable t) {
+            log("写入 ONNX 外部导入标记时跳过：" + t.getMessage());
+        }
+    }
+
+    private void copyLocalFile(File src, File dst) throws IOException {
+        try (InputStream in = new FileInputStream(src)) { copyToFile(in, dst); }
+    }
+
+    private String readFileText(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[8192]; int n;
+            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private File sevenZipBinary() throws IOException {
@@ -1846,7 +1971,7 @@ public class EngineService extends Service {
 
     /** Copies bundled Python pipeline scripts from APK assets into rootfs so thin updates refresh scripts too. */
     public void syncRuntimeScripts() {
-        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py", "export_hubert_onnx.py", "training_runner.py", "train_official_entry.py", "separate_tool.py"};
+        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py", "export_hubert_onnx.py", "training_runner.py", "train_official_entry.py", "separate_tool.py", "onnx_sep_tool.py"};
         File dir = new File(rootfs, "opt/rvc/scripts");
         dir.mkdirs();
         byte[] buf = new byte[16384];
@@ -1925,6 +2050,23 @@ public class EngineService extends Service {
     public File[] listOnnxModels() {
         File[] fs = getOnnxModelsDir().listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".onnx"));
         return fs == null ? new File[0] : fs;
+    }
+
+    public File getOnnxSepModelsDir() {
+        File d = new File(sharedDir, "onnx_sep_models");
+        d.mkdirs();
+        return d;
+    }
+
+    /** Voice timbre .onnx models for cover and realtime mode A (excludes hubert_ encoders). */
+    public List<String> listOnnxVoiceModels() {
+        List<String> out = new ArrayList<>();
+        File[] fs = getOnnxModelsDir().listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".onnx") && !n.startsWith("hubert_"));
+        if (fs != null) {
+            java.util.Arrays.sort(fs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (File f : fs) out.add(f.getName());
+        }
+        return out;
     }
 
     public File onnxFileForPthName(String pthName) {

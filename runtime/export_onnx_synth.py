@@ -27,6 +27,9 @@ def ensure_onnx(pth_path, out_path, force=False):
     if out.is_file() and meta_p.is_file() and not force:
         try:
             m = json.loads(meta_p.read_text(encoding="utf-8"))
+            if m.get("imported_external"):
+                print(f"[ONNX转换] 检测到外部导入的 ONNX 模型（imported_external 标记），直接复用不重导：{out}", flush=True)
+                return str(out.resolve())
             if m.get("pth_size") == pth.stat().st_size and m.get("pth_sha256") == _sha256(pth):
                 print(f"[ONNX转换] 已有与当前 .pth 完全对应的 ONNX 模型，直接复用：{out}", flush=True)
                 return str(out.resolve())

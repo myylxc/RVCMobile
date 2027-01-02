@@ -286,6 +286,74 @@ def main():
         print("[RVC] 分段/阶段进度监控、断点续算与逐段试听已就绪", flush=True)
     except Exception as _e:
         print(f"[RVC] 进度/试听钩子挂载跳过（不影响官方推理）：{_e}", flush=True)
+    # Pure ONNX voice mode: --model points to a user-imported .onnx synthesizer (no .pth needed).
+    _onnx_only_path = None
+    for _i, _a in enumerate(sys.argv):
+        if _a == "--model" and _i + 1 < len(sys.argv):
+            _v = sys.argv[_i + 1]
+            if _v.lower().endswith(".onnx"):
+                _onnx_only_path = _v
+            break
+    if _onnx_only_path:
+        from pathlib import Path as _Pth
+        _p_cand = _Pth(_onnx_only_path)
+        if not _p_cand.is_file() and (_Pth("/mnt/rvc/onnx_models") / _p_cand.name).is_file():
+            _onnx_only_path = str((_Pth("/mnt/rvc/onnx_models") / _p_cand.name).resolve())
+            for _i, _a in enumerate(sys.argv):
+                if _a == "--model":
+                    sys.argv[_i + 1] = _onnx_only_path
+                    break
+        _onnx_model_path = _onnx_only_path
+        os.environ["RVC_ONNX_MODEL"] = _onnx_only_path
+        if _synth_backend not in ("onnx_cpu", "onnx_qnn", "onnx_nnapi"):
+            _synth_backend = "onnx_cpu"
+            os.environ["RVC_SYNTH_BACKEND"] = "onnx_cpu"
+        import json as _json
+        print(f"[纯ONNX音色] 使用外部导入的 ONNX 音色合成器：{_onnx_model_path}（声码器后端 {_synth_backend}）", flush=True)
+        import infer.cli as _cli_mod
+        from infer.vc.modules import VC as _VC_cls
+
+        def _resolve_onnx_model(value):
+            cands = [
+                _Pth(str(value)),
+                _Pth("/mnt/rvc/onnx_models") / _Pth(str(value)).name,
+            ]
+            for c in cands:
+                if c.is_file():
+                    return c.resolve()
+            raise FileNotFoundError(f"找不到纯 ONNX 音色模型文件：{value}")
+
+        def _load_onnx_meta(model_path):
+            meta_p = _Pth(str(model_path) + ".json")
+            n_spk = 1
+            if meta_p.is_file():
+                try:
+                    m = _json.loads(meta_p.read_text(encoding="utf-8"))
+                    n_spk = max(1, int(m.get("n_speakers", 1)))
+                except Exception:
+                    pass
+            return n_spk, []
+
+        def _get_vc_onnx_only(self, model_name, *a, **kw):
+            proxy = _get_onnx_proxy()
+            runner = _proxy_holder.get("runner")
+            self.net_g = proxy
+            self.tgt_sr = int(getattr(runner, "tgt_sr", 48000) or 48000)
+            self.if_f0 = 1 if bool(getattr(runner, "if_f0", True)) else 0
+            self.version = str((getattr(runner, "meta", {}) or {}).get("version") or ("v1" if int(getattr(runner, "feat_dim", 768)) == 256 else "v2"))
+            self.cpt = {}
+            from infer.vc.pipeline import Pipeline as _Pipe
+            self.pipeline = _Pipe(self.tgt_sr, self.config)
+            if not hasattr(self, "hubert_model"):
+                self.hubert_model = None
+            print(f"[纯ONNX音色] 已挂载 ONNX 声码器到官方 VC 流程（tgt_sr={self.tgt_sr}, if_f0={self.if_f0}, version={self.version}）", flush=True)
+
+        _cli_mod.resolve_model = _resolve_onnx_model
+        _cli_mod.load_model_metadata = _load_onnx_meta
+        _VC_cls.get_vc = _get_vc_onnx_only
+        sys.argv[0] = "infer/cli.py"
+        sys.exit(_cli_mod.main())
+
     sys.argv[0] = "infer/cli.py"
     runpy.run_module("infer.cli", run_name="__main__")
 
