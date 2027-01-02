@@ -51,6 +51,7 @@ public class DownloadService extends Service {
         public String name;
         public String directUrl;
         public String proxyPrefix;
+        public String extraFallbackUrl; // optional additional release-tag URL fallback after primary/fallbackDirect
         public boolean fallbackDirect;
         public long expectedSize;
         public String expectedSha256; // known upfront for bundles; fetched from SHA256SUMS for apk/patch
@@ -72,6 +73,7 @@ public class DownloadService extends Service {
                     .putExtra("fallbackDirect", fallbackDirect).putExtra("expectedSize", expectedSize)
                     .putExtra("expectedSha256", expectedSha256 == null ? "" : expectedSha256)
                     .putExtra("sumsUrl", sumsUrl == null ? "" : sumsUrl)
+                    .putExtra("extraFallbackUrl", extraFallbackUrl == null ? "" : extraFallbackUrl)
                     .putExtra("outPath", outFile.getAbsolutePath())
                     .putExtra("partPath", partFile.getAbsolutePath()).putExtra("id", id);
         }
@@ -127,6 +129,7 @@ public class DownloadService extends Service {
         t.expectedSize = it.getLongExtra("expectedSize", 0L);
         t.expectedSha256 = it.getStringExtra("expectedSha256");
         t.sumsUrl = it.getStringExtra("sumsUrl");
+        t.extraFallbackUrl = it.getStringExtra("extraFallbackUrl");
         t.outFile = new File(it.getStringExtra("outPath"));
         t.partFile = new File(it.getStringExtra("partPath"));
         return t;
@@ -240,12 +243,19 @@ public class DownloadService extends Service {
         try {
             // Pass 1: preferred URL (proxy if set); Pass 2 (if proxy failed and fallback enabled): direct URL.
             List<String> urls = new ArrayList<>();
-            if (t.proxyPrefix != null && !t.proxyPrefix.isEmpty()) {
-                urls.add(t.proxyPrefix + t.directUrl);
-                if (t.fallbackDirect) urls.add(t.directUrl);
-            } else {
-                urls.add(t.directUrl);
+            java.util.LinkedHashSet<String> uniq = new java.util.LinkedHashSet<>();
+            List<String> bases = new ArrayList<>();
+            bases.add(t.directUrl);
+            if (t.extraFallbackUrl != null && !t.extraFallbackUrl.isEmpty()) bases.add(t.extraFallbackUrl);
+            for (String base : bases) {
+                if (t.proxyPrefix != null && !t.proxyPrefix.isEmpty()) {
+                    uniq.add(t.proxyPrefix + base);
+                    if (t.fallbackDirect) uniq.add(base);
+                } else {
+                    uniq.add(base);
+                }
             }
+            urls.addAll(uniq);
             Exception lastErr = null;
             boolean ok = false;
             for (int attempt = 0; attempt < urls.size(); attempt++) {
@@ -268,7 +278,7 @@ public class DownloadService extends Service {
                     if (sPauseReq) throw new PauseSignal();
                     // Keep downloaded .part bytes; next URL attempt will resume with Range from partFile.length().
                     if (attempt + 1 < urls.size()) {
-                        t.message = "当前线路失败（" + e.getMessage() + "），按开关自动回退直连并断点续传…";
+                        t.message = "当前线路失败（" + e.getMessage() + "），自动切换备用线路并断点续传…";
                         t.status = ST_RUNNING;
                         t.speedBps = 0;
                         notifyBar();

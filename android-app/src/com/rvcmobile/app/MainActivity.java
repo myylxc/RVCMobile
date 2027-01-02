@@ -1657,7 +1657,7 @@ public class MainActivity extends Activity {
     private android.widget.ProgressBar dlBar;
     private TextView dlInfoTv;
     private android.widget.Button dlPosBtn, dlNeuBtn, dlNegBtn;
-    private static final String BUNDLE_RELEASE_TAG = "v1.0.12";
+    private static final String BUNDLE_FALLBACK_TAG = "v1.0.23";
     private final Runnable dlTicker = new Runnable() {
         @Override public void run() {
             if (isFinishing() || isDestroyed()) return;
@@ -1868,7 +1868,7 @@ public class MainActivity extends Activity {
 
         LinearLayout cBun = Ui.card(this);
         cBun.addView(Ui.title(this, "离线环境分卷在线下载（每个分卷可单独下载）"));
-        cBun.addView(Ui.text(this, "装了精简/增量 APK 还没解包离线环境的用户：不必去浏览器手动下载 6 个大文件，在这里直接从 GitHub Releases 逐个下载 .tar.xz 分卷。每个分卷下载后自动核对内置官方大小和 SHA-256 并自动绑定到本地解包列表，累积下完所需分卷后去「环境」页点「解包 / 继续初始化（离线）」即可。", 12, Ui.MUTED));
+        cBun.addView(Ui.text(this, "装了精简/增量 APK 还没解包离线环境的用户：不必去浏览器手动下载 6 个大文件，在这里直接从 GitHub 最新正式版 Release（/releases/latest/download/ 动态地址，失败自动回退当前版固定地址与直连）逐个下载 .tar.xz 分卷。每个分卷下载后自动核对内置官方大小和 SHA-256 并自动绑定到本地解包列表，累积下完所需分卷后去「环境」页点「解包 / 继续初始化（离线）」即可。", 12, Ui.MUTED));
         bundleOnlineTv = Ui.text(this, bundleOnlineSummaryText(), 12, Ui.TEXT);
         bundleOnlineTv.setTextIsSelectable(true);
         bundleOnlineTv.setContentDescription("各离线分卷下载与绑定状态");
@@ -2227,7 +2227,8 @@ public class MainActivity extends Activity {
             t.id = "bundle-" + System.currentTimeMillis();
             t.kind = "bundle";
             t.name = b.getString("file");
-            t.directUrl = "https://github.com/myylxc/RVCMobile/releases/download/" + BUNDLE_RELEASE_TAG + "/" + t.name;
+            t.directUrl = "https://github.com/myylxc/RVCMobile/releases/latest/download/" + t.name;
+            t.extraFallbackUrl = "https://github.com/myylxc/RVCMobile/releases/download/" + BUNDLE_FALLBACK_TAG + "/" + t.name;
             t.proxyPrefix = currentProxyPrefix();
             t.fallbackDirect = prefs().getBoolean("upProxyFallback", true);
             t.expectedSize = b.getLong("size");
