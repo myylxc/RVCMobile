@@ -437,6 +437,218 @@ class OnnxRealtimeRVC:
 ACTIVE_CONN = None
 
 
+class HlsStreamer:
+    """Standard HLS (M3U8 + MPEG-TS/AAC) live push server backed by proot ffmpeg.
+
+    - Encodes realtime PCM16 48k mono into AAC and slices 1s .ts segments via ffmpeg -f hls.
+    - Serves live.m3u8 and .ts over HTTP (bound to 0.0.0.0 so LAN devices can pull it).
+    - Non-blocking bounded queue + background writer thread: never stalls realtime audio.
+    """
+
+    def __init__(self, port=47455, bitrate="128k", seg_sec=1.0, list_size=4, out_dir=None):
+        import queue, subprocess, threading
+        from collections import deque
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self._queue_mod = queue
+        self.port = int(port)
+        self.bitrate = bitrate if bitrate in ("96k", "128k", "192k") else "128k"
+        self.seg_sec = max(0.5, min(5.0, float(seg_sec)))
+        self.list_size = max(3, min(10, int(list_size)))
+        self.q = queue.Queue(maxsize=24)
+        self.err_lines = deque(maxlen=30)
+        self._stop = threading.Event()
+        self.proc = None
+        self.httpd = None
+        self._wthread = None
+        self._hthread = None
+        self.pushed_blocks = 0
+
+        base = out_dir or os.environ.get("RVC_HLS_DIR", "/opt/rvc/outputs/hls_live")
+        try:
+            os.makedirs(base, exist_ok=True)
+        except Exception:
+            base = "/tmp/rvc_hls_live"
+            os.makedirs(base, exist_ok=True)
+        self.out_dir = base
+        for fn in os.listdir(base):
+            if fn.startswith("seg_") or fn == "live.m3u8":
+                try:
+                    os.remove(os.path.join(base, fn))
+                except Exception:
+                    pass
+        self.m3u8_path = os.path.join(base, "live.m3u8")
+
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
+            "-vn", "-c:a", "aac", "-b:a", self.bitrate, "-ar", "48000", "-ac", "1",
+            "-f", "hls", "-hls_time", str(self.seg_sec), "-hls_list_size", str(self.list_size),
+            "-hls_flags", "delete_segments", "-hls_segment_type", "mpegts",
+            "-hls_segment_filename", os.path.join(base, "seg_%06d.ts"),
+            self.m3u8_path,
+        ]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _reply(self, code, ctype, body, cache="no-store"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", cache)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                self._handle()
+
+            def do_HEAD(self):
+                self._handle()
+
+            def _handle(self):
+                path = self.path.split("?", 1)[0]
+                try:
+                    if path in ("/", "/index.html"):
+                        html = (
+                            "<!doctype html><meta charset='utf-8'><title>RVCMobile HLS 实时推流</title>"
+                            "<h3>RVCMobile 实时变声 · 标准 HLS（M3U8）直播流</h3>"
+                            "<p>拉流地址（m3u8）：<a href='/live.m3u8'>http://127.0.0.1:" + str(outer.port) + "/live.m3u8</a></p>"
+                            "<p>支持 HLS 的播放器（VLC、ffplay、OBS 媒体源、支持 m3u8 的直播伴侣等）可直接打开上方地址。</p>"
+                            "<audio controls autoplay src='/live.m3u8' style='width:100%'></audio>"
+                        ).encode("utf-8")
+                        self._reply(200, "text/html; charset=utf-8", html)
+                        return
+                    if path in ("/live.m3u8", "/index.m3u8", "/playlist.m3u8"):
+                        if os.path.isfile(outer.m3u8_path):
+                            with open(outer.m3u8_path, "rb") as f:
+                                body = f.read()
+                        else:
+                            body = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+                                    "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-ALLOW-CACHE:NO\n").encode("utf-8")
+                        self._reply(200, "application/vnd.apple.mpegurl", body)
+                        return
+                    bn = os.path.basename(path)
+                    if path.startswith("/seg_") and bn == path[1:] and bn.endswith(".ts"):
+                        fp = os.path.join(outer.out_dir, bn)
+                        if os.path.isfile(fp):
+                            with open(fp, "rb") as f:
+                                body = f.read()
+                            self._reply(200, "video/mp2t", body, cache="max-age=30")
+                        else:
+                            self._reply(404, "text/plain", b"segment gone")
+                        return
+                    self._reply(404, "text/plain", b"not found")
+                except BrokenPipeError:
+                    pass
+                except Exception:
+                    try:
+                        self._reply(503, "text/plain", b"retry")
+                    except Exception:
+                        pass
+
+        class Srv(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.httpd = Srv(("0.0.0.0", self.port), Handler)
+        self._hthread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
+        self._hthread.start()
+
+        def stderr_loop():
+            try:
+                for line in self.proc.stderr:
+                    txt = line.decode("utf-8", errors="replace").strip()
+                    if txt:
+                        self.err_lines.append(txt)
+            except Exception:
+                pass
+
+        threading.Thread(target=stderr_loop, daemon=True).start()
+
+        def writer_loop():
+            try:
+                while True:
+                    item = self.q.get()
+                    if item is None or self._stop.is_set():
+                        break
+                    try:
+                        self.proc.stdin.write(item)
+                    except (BrokenPipeError, OSError):
+                        break
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        self._wthread = threading.Thread(target=writer_loop, daemon=True)
+        self._wthread.start()
+
+    def lan_ip(self):
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except Exception:
+            s.close()
+            return None
+
+    def describe_urls(self):
+        urls = ["http://127.0.0.1:%d/live.m3u8" % self.port]
+        ip = self.lan_ip()
+        if ip and not ip.startswith("127."):
+            urls.append("http://%s:%d/live.m3u8" % (ip, self.port))
+        return urls
+
+    def push(self, pcm_bytes):
+        if self._stop.is_set():
+            return
+        try:
+            self.q.put_nowait(pcm_bytes)
+            self.pushed_blocks += 1
+        except self._queue_mod.Full:
+            try:
+                self.q.get_nowait()
+                self.q.put_nowait(pcm_bytes)
+            except Exception:
+                pass
+
+    def close(self):
+        self._stop.set()
+        try:
+            self.q.put_nowait(None)
+        except Exception:
+            pass
+        if self._wthread is not None:
+            self._wthread.join(timeout=2.0)
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=8)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        if self.httpd is not None:
+            try:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+            except Exception:
+                pass
+        err_tail = " | ".join(list(self.err_lines)[-5:])
+        log(f"[HLS] 推流已结束（累计送编码 {self.pushed_blocks} 块）。ffmpeg 尾部信息：{err_tail}")
+
+
 def main():
     global STOP, ACTIVE_CONN
     ap = argparse.ArgumentParser()
@@ -455,6 +667,10 @@ def main():
     ap.add_argument("--vad-sensitivity", type=int, default=6)
     ap.add_argument("--vad-hold-ms", type=int, default=700)
     ap.add_argument("--vad-silence-mode", default="mute", choices=["mute", "pass"])
+    ap.add_argument("--hls-enable", type=int, default=0)
+    ap.add_argument("--hls-port", type=int, default=47455)
+    ap.add_argument("--hls-bitrate", default="128k", choices=["96k", "128k", "192k"])
+    ap.add_argument("--hls-seg-sec", type=float, default=1.0)
     args = ap.parse_args()
 
     import signal as _sig
@@ -497,6 +713,16 @@ def main():
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.sendall(b"READY\n")
     log("RT_CONNECTED 实时音频通道已连接")
+    hls = None
+    if int(getattr(args, "hls_enable", 0)) == 1:
+        try:
+            hls = HlsStreamer(port=args.hls_port, bitrate=args.hls_bitrate, seg_sec=args.hls_seg_sec, list_size=4)
+            log(f"[HLS] 标准 M3U8（HLS）直播推流已启动：AAC {args.hls_bitrate}，分段 {args.hls_seg_sec}s，窗口 4 段（HLS 固有延迟约 2~4 秒）")
+            for u in hls.describe_urls():
+                log(f"[HLS] 拉流地址（M3U8）：{u}")
+        except Exception as e:
+            hls = None
+            log(f"[HLS] 启动失败（不影响实时变声本体）：{e}；如端口被占用请更换推流端口")
 
     n_blocks = 0
     last_stat_t = time.time()
@@ -523,6 +749,8 @@ def main():
             if len(out_pcm) < n // 2:
                 out_pcm = np.pad(out_pcm, (0, n // 2 - len(out_pcm)))
             payload = out_pcm.tobytes()
+            if hls is not None:
+                hls.push(payload)
             conn.sendall(struct.pack(">i", len(payload)) + payload)
             now = time.time()
             if now - last_stat_t >= 1.0:
@@ -539,6 +767,11 @@ def main():
     except Exception as e:
         log(f"RT_ERROR 运行异常：{e}")
     finally:
+        if hls is not None:
+            try:
+                hls.close()
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:

@@ -174,6 +174,10 @@ public class RealtimeVoiceService extends Service {
         boolean vadEnable = cfg.getBooleanExtra("vadEnable", true);
         int vadSensitivity = cfg.getIntExtra("vadSensitivity", 6);
         int vadHoldMs = cfg.getIntExtra("vadHoldMs", 700);
+        boolean hlsEnable = cfg.getBooleanExtra("hlsEnable", false);
+        int hlsPort = cfg.getIntExtra("hlsPort", 47455);
+        String hlsBitrate = cfg.getStringExtra("hlsBitrate");
+        if (!"96k".equals(hlsBitrate) && !"192k".equals(hlsBitrate)) hlsBitrate = "128k";
         String vadSilenceMode = cfg.getStringExtra("vadSilenceMode");
         if (!"pass".equals(vadSilenceMode)) vadSilenceMode = "mute";
 
@@ -231,6 +235,10 @@ public class RealtimeVoiceService extends Service {
             g.add("--vad-sensitivity"); g.add(String.valueOf(vadSensitivity));
             g.add("--vad-hold-ms"); g.add(String.valueOf(vadHoldMs));
             g.add("--vad-silence-mode"); g.add(vadSilenceMode);
+            g.add("--hls-enable"); g.add(hlsEnable ? "1" : "0");
+            g.add("--hls-port"); g.add(String.valueOf(hlsPort));
+            g.add("--hls-bitrate"); g.add(hlsBitrate);
+            g.add("--hls-seg-sec"); g.add("1.0");
 
             ProcessBuilder pb = new ProcessBuilder(eng.buildProotArgs(g, "/opt/rvc/RVC"));
             Map<String, String> envMap = eng.prootOuterEnv();
@@ -375,7 +383,7 @@ public class RealtimeVoiceService extends Service {
             byte[] inBuf = new byte[bBytes];
             byte[] outBuf = new byte[bBytes];
 
-            statusText = "实时变声中" + (monitor ? "（耳返开启）" : "（耳返关闭，正在录音/推流）");
+            statusText = "实时变声中" + (monitor ? "（耳返开启）" : "（耳返关闭，正在录音/推流）") + (hlsEnable ? " · M3U8端口:" + hlsPort : "");
             log("[实时变声] 已开始实时采集与转换，块长 " + bSamples + " 样本（" + (bSamples * 1000 / sampleRate) + "ms），耳返=" + (monitor ? "开" : "关"));
 
             long lastUiMs = 0;

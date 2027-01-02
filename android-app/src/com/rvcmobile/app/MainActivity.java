@@ -80,6 +80,7 @@ public class MainActivity extends Activity {
     private Spinner rtModeSpinner, rtBackendSpinner, rtModelSpinner;
     private CheckBox rtMonitorBox, rtRecordBox;
     private EditText rtStreamPortEdit;
+    private EditText rtHlsPortEdit;
     private TextView rtStatusText, rtStatsText, rtLastFileText;
     private boolean pendingStartRt = false;
     private final Runnable rtTicker = new Runnable() {
@@ -1175,6 +1176,34 @@ public class MainActivity extends Activity {
         });
         col.addView(c2);
 
+        LinearLayout hlsCard = Ui.card(this);
+        hlsCard.addView(Ui.title(this, "标准 M3U8（HLS）推流（给 VLC / OBS / 直播伴侣拉流）"));
+        final CheckBox cbRtHls = Ui.check(this, "启用 M3U8（HLS）标准直播推流（AAC 编码 + .ts 分段 + live.m3u8 清单，HTTP 服务）", prefs().getBoolean("rtHlsEnable", false));
+        cbRtHls.setContentDescription("启用 M3U8 标准直播推流开关，勾选后开始实时变声时会开启 HTTP 推流服务");
+        cbRtHls.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("rtHlsEnable", v).apply());
+        hlsCard.addView(cbRtHls);
+        rtHlsPortEdit = Ui.edit(this, "M3U8 HTTP 服务端口（默认 47455，不要与上方 PCM 端口相同）");
+        rtHlsPortEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        rtHlsPortEdit.setText(prefs().getString("rtHlsPort", "47455"));
+        rtHlsPortEdit.setContentDescription("M3U8 推流 HTTP 端口，默认 47455");
+        hlsCard.addView(rtHlsPortEdit);
+        final String[] brVals = {"96k", "128k", "192k"};
+        String[] brLabels = {"推流音质：96 kbps（省流量，局域网/Wi-Fi 都够语音）", "推流音质：128 kbps（默认推荐）", "推流音质：192 kbps（更高码率）"};
+        String savedBr = prefs().getString("rtHlsBitrate", "128k");
+        Spinner brSpin = new Spinner(this);
+        ArrayAdapter<String> brAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, brLabels);
+        brAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        brSpin.setAdapter(brAd);
+        brSpin.setSelection("96k".equals(savedBr) ? 0 : ("192k".equals(savedBr) ? 2 : 1));
+        brSpin.setContentDescription("M3U8 推流音频码率");
+        brSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putString("rtHlsBitrate", brVals[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        hlsCard.addView(brSpin);
+        hlsCard.addView(Ui.text(this, "拉流方式：标准 HLS 地址为 http://手机IP:端口/live.m3u8（本机播放器用 http://127.0.0.1:端口/live.m3u8），开始实时变声后完整地址会打印在日志里。电脑 OBS 添加「媒体源」取消本地文件、填入该地址即可拉流；手机/电脑用 VLC、支持 M3U8 的播放器直接打开该地址即可收听。说明：① M3U8/HLS 是国际直播标准格式，切片传输天然有约 2~4 秒延迟（分段 1 秒×窗口 4 段），不适合当零延迟耳返，耳返请用本地扬声器/耳机；② 开关默认关闭（防额外编码开销与负优化），开启后独立后台线程编码推流，不会卡住实时变声；③ 与上方原始 PCM 推流端口互不影响，可同时开启。", 12, Ui.MUTED));
+        col.addView(hlsCard);
+
         LinearLayout c3 = Ui.card(this);
         c3.addView(Ui.title(this, "运行状态"));
         rtStatusText = Ui.text(this, "", 14, Ui.TEXT);
@@ -1256,6 +1285,13 @@ public class MainActivity extends Activity {
         it.putExtra("monitor", rtMonitorBox != null && rtMonitorBox.isChecked());
         it.putExtra("record", rtRecordBox == null || rtRecordBox.isChecked());
         it.putExtra("extStreamPort", port);
+        int hlsPort = 47455;
+        try { if (rtHlsPortEdit != null) hlsPort = Integer.parseInt(rtHlsPortEdit.getText().toString().trim()); } catch (Throwable ignored) {}
+        if (hlsPort <= 0 || hlsPort > 65535 || (port > 0 && hlsPort == port)) hlsPort = 47455;
+        prefs().edit().putString("rtHlsPort", String.valueOf(hlsPort)).apply();
+        it.putExtra("hlsEnable", prefs().getBoolean("rtHlsEnable", false));
+        it.putExtra("hlsPort", hlsPort);
+        it.putExtra("hlsBitrate", prefs().getString("rtHlsBitrate", "128k"));
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(it); else startService(it);
         toast("正在启动实时变声，模型加载与 QNN 编译进度请见日志");
         statusTextSafe("正在启动…");
