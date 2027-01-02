@@ -174,6 +174,13 @@ public class RealtimeVoiceService extends Service {
         boolean vadEnable = cfg.getBooleanExtra("vadEnable", true);
         int vadSensitivity = cfg.getIntExtra("vadSensitivity", 6);
         int vadHoldMs = cfg.getIntExtra("vadHoldMs", 700);
+        String micSource = cfg.getStringExtra("micSource");
+        if (micSource == null) micSource = "mic";
+        boolean phraseMode = "onnx".equals(mode) && cfg.getBooleanExtra("phraseMode", true);
+        int phraseHoldMs = cfg.getIntExtra("phraseHoldMs", 800);
+        int phraseMaxMs = cfg.getIntExtra("phraseMaxMs", 4000);
+        String hlsProfile = cfg.getStringExtra("hlsProfile");
+        if (!"fast".equals(hlsProfile) && !"ultra".equals(hlsProfile)) hlsProfile = "stable";
         boolean hlsEnable = cfg.getBooleanExtra("hlsEnable", false);
         int hlsPort = cfg.getIntExtra("hlsPort", 47455);
         String hlsBitrate = cfg.getStringExtra("hlsBitrate");
@@ -238,7 +245,11 @@ public class RealtimeVoiceService extends Service {
             g.add("--hls-enable"); g.add(hlsEnable ? "1" : "0");
             g.add("--hls-port"); g.add(String.valueOf(hlsPort));
             g.add("--hls-bitrate"); g.add(hlsBitrate);
-            g.add("--hls-seg-sec"); g.add("1.0");
+            g.add("--hls-seg-sec"); g.add("2.0");
+            g.add("--hls-profile"); g.add(hlsProfile);
+            g.add("--phrase-mode"); g.add(phraseMode ? "1" : "0");
+            g.add("--phrase-hold-ms"); g.add(String.valueOf(phraseHoldMs));
+            g.add("--phrase-max-ms"); g.add(String.valueOf(phraseMaxMs));
 
             ProcessBuilder pb = new ProcessBuilder(eng.buildProotArgs(g, "/opt/rvc/RVC"));
             Map<String, String> envMap = eng.prootOuterEnv();
@@ -269,8 +280,12 @@ public class RealtimeVoiceService extends Service {
                     String line;
                     while ((line = br.readLine()) != null) {
                         if (line.startsWith("RT_STAT ")) {
-                            try { JSONObject jo = new JSONObject(line.substring(8)); statsText = "单块计算 " + jo.optString("cost_ms") + "ms · RTF " + jo.optString("rtf") + "（已处理 " + jo.optString("blocks") + " 块）"
-                                    + (jo.optString("vad", "").isEmpty() ? "" : " · " + jo.optString("vad") + "（累计推理 " + jo.optInt("vad_inferred") + " 块 / 跳过静音 " + jo.optInt("vad_skipped") + " 块）"); } catch (Throwable e2) { statsText = line.substring(8); }
+                            try { JSONObject jo = new JSONObject(line.substring(8)); if (jo.optInt("phrase", 0) == 1) {
+                                statsText = "整段变声已合成 " + jo.optInt("vad_inferred") + " 句 · 状态：" + jo.optString("vad") + " · 最近一句模型耗时 " + jo.optInt("phrase_cost_ms") + "ms";
+                            } else {
+                                statsText = "单块计算 " + jo.optString("cost_ms") + "ms · RTF " + jo.optString("rtf") + "（已处理 " + jo.optString("blocks") + " 块）"
+                                    + (jo.optString("vad", "").isEmpty() ? "" : " · " + jo.optString("vad") + "（累计推理 " + jo.optInt("vad_inferred") + " 块 / 跳过静音 " + jo.optInt("vad_skipped") + " 块）");
+                            } } catch (Throwable e2) { statsText = line.substring(8); }
                         } else if (line.startsWith("RT_LISTENING")) {
                             log("[实时变声] Python 引擎已监听本地端口 " + pyPort);
                         } else if (line.startsWith("RT_ERROR")) {
@@ -325,9 +340,23 @@ public class RealtimeVoiceService extends Service {
             final int bBytes = bSamples * 2;
 
             int minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            int recBufSize = Math.max(minBuf * 2, bBytes * 4);
-            AudioRecord ar = new AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBufSize);
+            int recBufSize = phraseMode ? Math.max(minBuf * 2, bBytes * 2) : Math.max(minBuf * 2, bBytes * 4);
+            int srcPref = MediaRecorder.AudioSource.MIC;
+            String srcLabel = "MIC 普通麦克风";
+            if ("voice_comm".equals(micSource)) {
+                srcPref = MediaRecorder.AudioSource.VOICE_COMMUNICATION; srcLabel = "VOICE_COMMUNICATION 通话降噪通道（带系统降噪/AEC）";
+            } else if ("unprocessed".equals(micSource) && Build.VERSION.SDK_INT >= 24) {
+                srcPref = MediaRecorder.AudioSource.UNPROCESSED; srcLabel = "UNPROCESSED 原始麦克风直录（不走系统降噪）";
+            }
+            AudioRecord ar = new AudioRecord(srcPref, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBufSize);
+            if (ar.getState() != AudioRecord.STATE_INITIALIZED && srcPref != MediaRecorder.AudioSource.MIC) {
+                try { ar.release(); } catch (Throwable ignored) {}
+                log("[实时变声] 所选麦克风源「" + srcLabel + "」初始化失败，已自动回退普通 MIC 麦克风");
+                srcLabel = "MIC 普通麦克风（回退）";
+                ar = new AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBufSize);
+            }
             audioRecord = ar;
+            log("[实时变声] 输入音源：" + srcLabel);
             if (ar.getState() != AudioRecord.STATE_INITIALIZED) throw new Exception("麦克风初始化失败（AudioRecord 未就绪）");
 
             AudioTrack localAt = null;
@@ -381,7 +410,7 @@ public class RealtimeVoiceService extends Service {
             DataOutputStream out = new DataOutputStream(sock.getOutputStream());
             sock.setSoTimeout(120000);
             byte[] inBuf = new byte[bBytes];
-            byte[] outBuf = new byte[bBytes];
+            byte[] outBuf = new byte[Math.max(bBytes, 65536)];
 
             statusText = "实时变声中" + (monitor ? "（耳返开启）" : "（耳返关闭，正在录音/推流）") + (hlsEnable ? " · M3U8端口:" + hlsPort : "");
             log("[实时变声] 已开始实时采集与转换，块长 " + bSamples + " 样本（" + (bSamples * 1000 / sampleRate) + "ms），耳返=" + (monitor ? "开" : "关"));
@@ -401,36 +430,42 @@ public class RealtimeVoiceService extends Service {
                 out.flush();
 
                 int retLen = in.readInt();
-                if (retLen != bBytes) throw new IOException("实时引擎返回帧长度异常：" + retLen + "，预期 " + bBytes);
+                if (retLen < 0 || retLen > 48000 * 2 * 30) throw new IOException("实时引擎返回帧长度异常：" + retLen);
+                if (retLen > outBuf.length) outBuf = new byte[Math.min(retLen * 2, 48000 * 2 * 30)];
                 int rg = 0;
-                while (rg < bBytes) {
-                    int r = in.read(outBuf, rg, bBytes - rg);
+                while (rg < retLen) {
+                    int r = in.read(outBuf, rg, retLen - rg);
                     if (r < 0) throw new IOException("实时引擎连接断开（EOF）");
                     rg += r;
                 }
-                framesProcessed += bSamples;
+                framesProcessed += retLen / 2;
 
-                if (localAt != null) {
-                    int off = 0;
-                    while (off < bBytes) {
-                        int w = localAt.write(outBuf, off, bBytes - off);
-                        if (w <= 0) break;
-                        off += w;
-                    }
-                }
-                if (wavOut != null) {
-                    wavOut.write(outBuf, 0, bBytes);
-                }
-                if (!extClients.isEmpty()) {
-                    for (Socket ec : extClients) {
-                        try {
-                            ec.getOutputStream().write(outBuf, 0, bBytes);
-                            ec.getOutputStream().flush();
-                        } catch (Throwable te) {
-                            try { ec.close(); } catch (Throwable ignored) {}
-                            extClients.remove(ec);
+                if (retLen > 0) {
+                    if (localAt != null) {
+                        int off = 0;
+                        while (off < retLen) {
+                            int w = localAt.write(outBuf, off, retLen - off);
+                            if (w <= 0) break;
+                            off += w;
                         }
                     }
+                    if (wavOut != null) {
+                        wavOut.write(outBuf, 0, retLen);
+                    }
+                    if (!extClients.isEmpty()) {
+                        for (Socket ec : extClients) {
+                            try {
+                                ec.getOutputStream().write(outBuf, 0, retLen);
+                                ec.getOutputStream().flush();
+                            } catch (Throwable te) {
+                                try { ec.close(); } catch (Throwable ignored) {}
+                                extClients.remove(ec);
+                            }
+                        }
+                    }
+                }
+                if (phraseMode && retLen > 0 && Build.VERSION.SDK_INT >= 23) {
+                    drainStaleMic(ar, bBytes);
                 }
 
                 long now = System.currentTimeMillis();
@@ -451,6 +486,22 @@ public class RealtimeVoiceService extends Service {
                 stopAll("工作线程结束");
             }
         }
+    }
+
+    private void drainStaleMic(AudioRecord ar, int bBytes) {
+        try {
+            byte[] tmp = new byte[Math.max(bBytes, 16384)];
+            long disc = 0;
+            while (!stopRequested) {
+                int rr = ar.read(tmp, 0, tmp.length, AudioRecord.READ_NON_BLOCKING);
+                if (rr <= 0) break;
+                disc += rr;
+                if (disc > 48000L * 2 * 20) break;
+            }
+            if (disc > (long) bBytes * 2) {
+                log("[实时变声] 整段变声推理期间麦克风缓存积压了约 " + (disc / 96) + "ms 旧声音，已丢弃旧缓存保持最新输入（防延迟越滚越大）");
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static int pickFreePort() throws IOException {

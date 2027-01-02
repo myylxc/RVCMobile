@@ -1128,6 +1128,42 @@ public class MainActivity extends Activity {
         attachIntSeek(c1, "处理块长 ms（DSP 建议 60-100，方案 A 建议 120-240）", 300, rtBlockMs[0], p -> { rtBlockMs[0] = Math.max(40, p); return rtBlockMs[0] + " ms"; });
         col.addView(c1);
 
+        LinearLayout micCard = Ui.card(this);
+        micCard.addView(Ui.title(this, "输入麦克风音源选择（AudioRecord 通道）"));
+        final String[] msVals = {"mic", "voice_comm", "unprocessed"};
+        String[] msLabels = {
+            "普通麦克风 MIC（系统默认处理）",
+            "通话降噪通道 VOICE_COMMUNICATION（打电话用的通道，带系统降噪/AEC）",
+            "原始麦克风直录 UNPROCESSED（不走系统降噪/处理，不支持自动回退 MIC）"
+        };
+        String savedMs = prefs().getString("rtMicSource", "mic");
+        Spinner msSpin = new Spinner(this);
+        ArrayAdapter<String> msAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, msLabels);
+        msAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        msSpin.setAdapter(msAd);
+        msSpin.setSelection("voice_comm".equals(savedMs) ? 1 : ("unprocessed".equals(savedMs) ? 2 : 0));
+        msSpin.setContentDescription("选择实时变声输入麦克风通道");
+        msSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putString("rtMicSource", msVals[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        micCard.addView(msSpin);
+        micCard.addView(Ui.text(this, "说明：通话降噪通道会启用系统通话降噪/回声消除，适合嘈杂环境说话，但系统降噪有时会把句首轻音当噪声压掉一点；原始直录保留全部细节适合安静环境；普通麦克风介于两者之间。三种音源都不会强制切换手机音频模式，避免外放被切到听筒。", 12, Ui.MUTED));
+        col.addView(micCard);
+
+        LinearLayout phCard = Ui.card(this);
+        phCard.addView(Ui.title(this, "攒句整段变声（小块只用于检测，整段送模型）"));
+        final CheckBox cbPhrase = Ui.check(this, "开启攒句整段变声（仅方案 A 生效）：小块只跑说话检测，把整句话攒起来一次性送模型（推荐手机性能有限时用）", prefs().getBoolean("rtPhraseEnable", true));
+        cbPhrase.setContentDescription("攒句整段变声开关，开启后静音期不推理，说话结束后整句送模型");
+        cbPhrase.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("rtPhraseEnable", v).apply());
+        phCard.addView(cbPhrase);
+        attachIntSeek(phCard, "判句停顿时间（停顿多久算一句话说完，然后整段送模型）", 20, prefs().getInt("rtPhraseHoldMs", 800) / 100, p -> {
+            int ms = Math.max(200, p * 100); prefs().edit().putInt("rtPhraseHoldMs", ms).apply(); return ms + " ms"; });
+        attachIntSeek(phCard, "单句最长上限（连续不停说话超过该长度强制切一段先变声，防一句太长卡死）", 80, Math.max(15, prefs().getInt("rtPhraseMaxMs", 4000) / 100), p -> {
+            int ms = Math.max(1500, p * 100); prefs().edit().putInt("rtPhraseMaxMs", ms).apply(); return ms + " ms"; });
+        phCard.addView(Ui.text(this, "为什么这样更适合手机：160ms 小块每次都带约 700ms 上下文重复跑模型，开销放大好几倍，而且模型算得比说得慢时麦克风旧声音越攒越多。整段模式只在 10ms 级小帧上跑极轻的说话检测，静音期 0 次模型调用；检测到说话后整句（含句首 250ms 预卷防丢字头，句尾自动裁掉多余空白留 180ms 尾音）只推理一次，模型看到完整句子上下文更连贯自然。输出完一段会自动丢弃推理期间积压的旧麦克风缓存，延迟不会越滚越大。开启时本卡生效（灵敏度沿用上方 VAD 灵敏度），上方「块级 VAD 门控开关」不影响本模式；关闭本开关即回到逐块连续/门控模式。延迟=句尾停顿+整段模型耗时。", 12, Ui.MUTED));
+        col.addView(phCard);
+
         LinearLayout vadCard = Ui.card(this);
         vadCard.addView(Ui.title(this, "模型变声·说话检测门控（VAD，仅方案 A 生效）"));
         final CheckBox cbRtVad = Ui.check(this, "只把说话片段丢给模型变声，无人说话/静音段直接跳过模型推理（省算力防延迟堆积）", prefs().getBoolean("rtVadEnable", true));
@@ -1201,7 +1237,25 @@ public class MainActivity extends Activity {
             public void onNothingSelected(android.widget.AdapterView<?> p) {}
         });
         hlsCard.addView(brSpin);
-        hlsCard.addView(Ui.text(this, "拉流方式：标准 HLS 地址为 http://手机IP:端口/live.m3u8（本机播放器用 http://127.0.0.1:端口/live.m3u8），开始实时变声后完整地址会打印在日志里。电脑 OBS 添加「媒体源」取消本地文件、填入该地址即可拉流；手机/电脑用 VLC、支持 M3U8 的播放器直接打开该地址即可收听。说明：① M3U8/HLS 是国际直播标准格式，切片传输天然有约 2~4 秒延迟（分段 1 秒×窗口 4 段），不适合当零延迟耳返，耳返请用本地扬声器/耳机；② 开关默认关闭（防额外编码开销与负优化），开启后独立后台线程编码推流，不会卡住实时变声；③ 与上方原始 PCM 推流端口互不影响，可同时开启。", 12, Ui.MUTED));
+        final String[] hpVals = {"stable", "ultra", "fast"};
+        String[] hpLabels = {
+            "推流抗卡顿档位：稳定 2秒分段×8段窗口（默认推荐，手机慢模型不易断）",
+            "推流抗卡顿档位：超稳 3秒分段×10段窗口（最抗抖动，延迟约 10~18 秒）",
+            "推流抗卡顿档位：轻快 1秒分段×6段窗口（仅模型很快时尝试，延迟最低）"
+        };
+        String savedHp = prefs().getString("rtHlsProfile", "stable");
+        Spinner hpSpin = new Spinner(this);
+        ArrayAdapter<String> hpAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, hpLabels);
+        hpAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        hpSpin.setAdapter(hpAd);
+        hpSpin.setSelection("ultra".equals(savedHp) ? 1 : ("fast".equals(savedHp) ? 2 : 0));
+        hpSpin.setContentDescription("M3U8 推流抗卡顿档位");
+        hpSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putString("rtHlsProfile", hpVals[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        hlsCard.addView(hpSpin);
+        hlsCard.addView(Ui.text(this, "拉流方式：标准 HLS 地址为 http://手机IP:端口/live.m3u8（本机播放器用 http://127.0.0.1:端口/live.m3u8），开始实时变声后完整地址会打印在日志里。电脑 OBS 添加「媒体源」取消本地文件、填入该地址即可拉流；手机/电脑用 VLC、支持 M3U8 的播放器直接打开该地址即可收听。说明：① 已升级为墙钟匀速喂流（模型卡顿欠载时补静音保持切片节奏不断）+ 不在播放期间删除旧分片（防播放器慢半拍拉片 404 报播放失败）+ 清单损坏回退缓存。HLS 切片天然有几秒到十几秒延迟（看所选档位），不适合当零延迟耳返，耳返请用本地扬声器/耳机；② 开关默认关闭（防额外编码开销与负优化），开启后独立后台线程编码推流，不会卡住实时变声；③ 与上方原始 PCM 推流端口互不影响，可同时开启。", 12, Ui.MUTED));
         col.addView(hlsCard);
 
         LinearLayout c3 = Ui.card(this);
@@ -1292,6 +1346,11 @@ public class MainActivity extends Activity {
         it.putExtra("hlsEnable", prefs().getBoolean("rtHlsEnable", false));
         it.putExtra("hlsPort", hlsPort);
         it.putExtra("hlsBitrate", prefs().getString("rtHlsBitrate", "128k"));
+        it.putExtra("hlsProfile", prefs().getString("rtHlsProfile", "stable"));
+        it.putExtra("micSource", prefs().getString("rtMicSource", "mic"));
+        it.putExtra("phraseMode", prefs().getBoolean("rtPhraseEnable", true));
+        it.putExtra("phraseHoldMs", Math.max(250, prefs().getInt("rtPhraseHoldMs", 800)));
+        it.putExtra("phraseMaxMs", Math.max(1500, prefs().getInt("rtPhraseMaxMs", 4000)));
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(it); else startService(it);
         toast("正在启动实时变声，模型加载与 QNN 编译进度请见日志");
         statusTextSafe("正在启动…");

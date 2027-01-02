@@ -306,6 +306,26 @@ class OnnxRealtimeRVC:
                 "只把说话段与句内短停顿送模型，静音块直接跳过推理。")
         else:
             log("[实时A] 说话检测门控开关关闭：保持逐块连续送模型（原版行为）")
+        self.phrase_mode = (int(getattr(args, "phrase_mode", 0)) == 1)
+        self.phrase_hold_ms = max(250, min(2500, int(getattr(args, "phrase_hold_ms", 800))))
+        self.phrase_max_ms = max(1500, min(8000, int(getattr(args, "phrase_max_ms", 4000))))
+        self._phrase_gate = None
+        self._ph_collecting = False
+        self._ph_chunks = []
+        self._ph_n = 0
+        self._preroll = []
+        self._preroll_n = 0
+        self._ph_done = 0
+        self._ph_last_cost_ms = 0.0
+        self._ph_skipped_blocks = 0
+        if self.phrase_mode:
+            import collections as _col
+            self._preroll = _col.deque()
+            self._phrase_gate = VoiceActivityGate(sr=48000, sensitivity=int(getattr(args, "vad_sensitivity", 6)), hold_ms=self.phrase_hold_ms)
+            self.vad_stats = {"state": "静音待机·跳过模型", "skipped": 0, "inferred": 0, "db": -120.0}
+            log(f"[实时A-整段] 攒句整段变声已开启：小块只做 10ms 级说话检测，静音期不跑模型；说话攒成整句（含 250ms 句首预卷，句尾留 180ms 尾音）一次性送模型。判句停顿={self.phrase_hold_ms}ms，单句上限={self.phrase_max_ms}ms。")
+        else:
+            log("[实时A-整段] 攒句整段模式关闭：按输入块逐块送模型")
 
     def _infer_16k(self, audio16):
         torch, F, soxr = self.torch, self.F, self.soxr
@@ -383,7 +403,96 @@ class OnnxRealtimeRVC:
         self.prev_out_tail = seg48[-max(xf, 32):].copy()
         return seg48
 
+    def _process_phrase(self, x48):
+        b48 = len(x48)
+        x = np.asarray(x48, dtype=np.float32).reshape(-1)
+        active, db, thresh_db, changed = self._phrase_gate.step(x48)
+
+        self._preroll.append(x.copy())
+        self._preroll_n += len(x)
+        max_pre = int(0.25 * 48000)
+        while len(self._preroll) > 1 and (self._preroll_n - len(self._preroll[0])) >= max_pre:
+            old = self._preroll.popleft()
+            self._preroll_n -= len(old)
+        self.vad_stats["db"] = round(db, 1)
+
+        if not self._ph_collecting:
+            self._ph_skipped_blocks += 1
+            self.vad_stats["skipped"] = self._ph_skipped_blocks
+            if not active:
+                self.vad_stats["state"] = "静音待机·跳过模型"
+                return np.zeros(0, dtype=np.float32)
+            pre = list(self._preroll)[:-1] if len(self._preroll) > 1 else []
+            self._ph_chunks = list(pre) + [x.copy()]
+            self._ph_n = sum(len(c) for c in self._ph_chunks)
+            self._ph_collecting = True
+            self.vad_stats["state"] = f"攒句中（第 {self._ph_done + 1} 句）"
+            log(f"[实时A-整段] 检测到说话起点，开始攒句（句首预卷 {(self._ph_n - b48) / 48.0:.0f}ms）")
+            if self._ph_n < int(self.phrase_max_ms * 48):
+                return np.zeros(0, dtype=np.float32)
+        else:
+            self._ph_chunks.append(x.copy())
+            self._ph_n += b48
+            self.vad_stats["state"] = f"攒句中（{self._ph_n / 48000.0:.1f}s）"
+            is_force = self._ph_n >= int(self.phrase_max_ms * 48)
+            if active and not is_force:
+                return np.zeros(0, dtype=np.float32)
+
+        t_inf = time.perf_counter()
+        seg = np.concatenate(self._ph_chunks) if self._ph_chunks else x
+        end_by_silence = not active
+        force_cont = False
+        if end_by_silence:
+            tail_samp = int(getattr(self._phrase_gate, "samples_since_voice", 0))
+            trim = max(0, tail_samp - int(0.18 * 48000))
+            trim = min(trim, int(len(seg) * 0.6))
+            if trim > 0:
+                seg = seg[:len(seg) - trim]
+            self._ph_collecting = False
+            self._ph_chunks = []
+            self._ph_n = 0
+        else:
+            force_cont = True
+            ov = min(int(0.10 * 48000), len(seg) // 4)
+            self._ph_chunks = [seg[-ov:].copy()] if ov > 0 else []
+            self._ph_n = ov
+            self._ph_collecting = True
+            self._phrase_gate.active = True
+            self._phrase_gate.samples_since_voice = 0
+
+        b16_seg = self._rs(seg.astype(np.float32), 48000, 16000)
+        self.hist_16k = np.concatenate([self.hist_16k, b16_seg])
+        max_keep = self.extra_16k * 2
+        if len(self.hist_16k) > max_keep:
+            self.hist_16k = self.hist_16k[-max_keep:]
+
+        y_t = self._infer_16k(b16_seg)
+        out48 = np.asarray(self._rs(y_t, self.tgt_sr, 48000), dtype=np.float32).reshape(-1)
+        exp_n = len(seg)
+        if abs(len(out48) - exp_n) > exp_n * 0.25:
+            tmp = np.zeros(exp_n, dtype=np.float32)
+            tmp[:min(exp_n, len(out48))] = out48[:min(exp_n, len(out48))]
+            out48 = tmp
+
+        fi = min(int(0.018 * 48000), len(out48) // 4)
+        fo = min(int(0.030 * 48000), len(out48) // 4)
+        if fi > 4:
+            out48[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+        if fo > 4:
+            out48[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+
+        self._ph_done += 1
+        self.vad_stats["inferred"] = self._ph_done
+        self._ph_last_cost_ms = (time.perf_counter() - t_inf) * 1000.0
+        self.vad_stats["state"] = f"已整段变声 {self._ph_done} 句"
+        dur_s = len(seg) / 48000.0
+        rtf_s = (self._ph_last_cost_ms / 1000.0) / max(0.05, dur_s)
+        log(f"[实时A-整段] 第 {self._ph_done} 句整段合成完成：音频 {dur_s:.2f}s，模型推理 {self._ph_last_cost_ms / 1000.0:.2f}s（该句 RTF={rtf_s:.2f}），" + ("长句达到上限分段，继续攒下一段" if force_cont else "回到待机听下一句"))
+        return out48
+
     def process(self, x48):
+        if getattr(self, "phrase_mode", False):
+            return self._process_phrase(x48)
         b48 = len(x48)
         b16 = int(round(b48 * 16000.0 / 48000.0))
         b16_res = self._rs(x48.astype(np.float32), 48000, 16000)
@@ -438,30 +547,48 @@ ACTIVE_CONN = None
 
 
 class HlsStreamer:
-    """Standard HLS (M3U8 + MPEG-TS/AAC) live push server backed by proot ffmpeg.
+    """Wall-clock paced standard HLS (M3U8 + MPEG-TS/AAC) server backed by proot ffmpeg.
 
-    - Encodes realtime PCM16 48k mono into AAC and slices 1s .ts segments via ffmpeg -f hls.
-    - Serves live.m3u8 and .ts over HTTP (bound to 0.0.0.0 so LAN devices can pull it).
-    - Non-blocking bounded queue + background writer thread: never stalls realtime audio.
+    Fixes M3U8 'play -> fail -> retry works' under slow model inference:
+    1) Pacer thread feeds ffmpeg exactly 20ms of PCM per 20ms wall time (fills silence on underrun,
+       trims backlog when >2.5s ahead) -> ffmpeg emits .ts segments at steady wall-clock intervals.
+    2) No mid-session deletion of segment files (files older than 120s cleaned by janitor only)
+       -> eliminates HTTP 404 when a player lags behind the sliding playlist window.
+    3) Playlist served from last-valid cache if on-disk file is momentarily unreadable.
     """
 
-    def __init__(self, port=47455, bitrate="128k", seg_sec=1.0, list_size=4, out_dir=None):
+    PROFILES = {
+        "fast": (1.0, 6),
+        "stable": (2.0, 8),
+        "ultra": (3.0, 10),
+    }
+
+    def __init__(self, port=47455, bitrate="128k", seg_sec=2.0, list_size=8, out_dir=None, profile="stable"):
         import queue, subprocess, threading
         from collections import deque
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        self._queue_mod = queue
+        self._threading = threading
         self.port = int(port)
         self.bitrate = bitrate if bitrate in ("96k", "128k", "192k") else "128k"
-        self.seg_sec = max(0.5, min(5.0, float(seg_sec)))
-        self.list_size = max(3, min(10, int(list_size)))
-        self.q = queue.Queue(maxsize=24)
+        prof = self.PROFILES.get(profile)
+        if prof is not None:
+            self.seg_sec, self.list_size = prof
+        else:
+            self.seg_sec = max(0.5, min(5.0, float(seg_sec)))
+            self.list_size = max(3, min(20, int(list_size)))
+        self.profile = profile if profile in self.PROFILES else "stable"
+        self._lock = threading.Lock()
+        self.buf = bytearray()
+        self.max_keep_bytes = int(48000 * 2 * 2.5)
         self.err_lines = deque(maxlen=30)
         self._stop = threading.Event()
+        self._closing = threading.Event()
         self.proc = None
         self.httpd = None
-        self._wthread = None
-        self._hthread = None
         self.pushed_blocks = 0
+        self.underrun_ticks = 0
+        self.dropped_sec = 0.0
+        self._last_pl_bytes = b""
 
         base = out_dir or os.environ.get("RVC_HLS_DIR", "/opt/rvc/outputs/hls_live")
         try:
@@ -483,11 +610,15 @@ class HlsStreamer:
             "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
             "-vn", "-c:a", "aac", "-b:a", self.bitrate, "-ar", "48000", "-ac", "1",
             "-f", "hls", "-hls_time", str(self.seg_sec), "-hls_list_size", str(self.list_size),
-            "-hls_flags", "delete_segments", "-hls_segment_type", "mpegts",
+            "-hls_segment_type", "mpegts",
             "-hls_segment_filename", os.path.join(base, "seg_%06d.ts"),
             self.m3u8_path,
         ]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        time.sleep(0.25)
+        if self.proc.poll() is not None:
+            err_txt = " | ".join(self.err_lines)
+            raise RuntimeError("ffmpeg 启动后立即退出：" + (err_txt or "无错误输出"))
 
         outer = self
 
@@ -525,12 +656,21 @@ class HlsStreamer:
                         self._reply(200, "text/html; charset=utf-8", html)
                         return
                     if path in ("/live.m3u8", "/index.m3u8", "/playlist.m3u8"):
+                        body = None
                         if os.path.isfile(outer.m3u8_path):
-                            with open(outer.m3u8_path, "rb") as f:
-                                body = f.read()
-                        else:
-                            body = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
-                                    "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-ALLOW-CACHE:NO\n").encode("utf-8")
+                            try:
+                                with open(outer.m3u8_path, "rb") as f:
+                                    cand = f.read()
+                                if cand.startswith(b"#EXTM3U") and cand.endswith(b"\n"):
+                                    outer._last_pl_bytes = cand
+                                    body = cand
+                            except Exception:
+                                pass
+                        if body is None:
+                            body = outer._last_pl_bytes or (
+                                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n"
+                                "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-ALLOW-CACHE:NO\n" % max(1, int(outer.seg_sec))
+                            ).encode("utf-8")
                         self._reply(200, "application/vnd.apple.mpegurl", body)
                         return
                     bn = os.path.basename(path)
@@ -539,7 +679,7 @@ class HlsStreamer:
                         if os.path.isfile(fp):
                             with open(fp, "rb") as f:
                                 body = f.read()
-                            self._reply(200, "video/mp2t", body, cache="max-age=30")
+                            self._reply(200, "video/mp2t", body, cache="max-age=60")
                         else:
                             self._reply(404, "text/plain", b"segment gone")
                         return
@@ -557,8 +697,7 @@ class HlsStreamer:
             daemon_threads = True
 
         self.httpd = Srv(("0.0.0.0", self.port), Handler)
-        self._hthread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
-        self._hthread.start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
 
         def stderr_loop():
             try:
@@ -571,25 +710,77 @@ class HlsStreamer:
 
         threading.Thread(target=stderr_loop, daemon=True).start()
 
-        def writer_loop():
+        def pacer_loop():
+            tick_s = 0.02
+            tick_bytes = int(48000 * 2 * tick_s)  # 1920 bytes
+            next_t = time.monotonic()
+            last_janitor = time.monotonic()
+            last_flush_bytes = b""
             try:
-                while True:
-                    item = self.q.get()
-                    if item is None or self._stop.is_set():
+                while not self._stop.is_set():
+                    next_t += tick_s
+                    now = time.monotonic()
+                    if next_t - now > 0:
+                        time.sleep(next_t - now)
+                    elif now - next_t > 0.15:
+                        next_t = now  # resync after long system stall, never burst-write backlog
+
+                    if self._closing.is_set():
+                        # Drain all real audio still queued into ffmpeg before closing stdin.
+                        with self._lock:
+                            tail = bytes(self.buf)
+                            self.buf.clear()
+                        try:
+                            if tail:
+                                self.proc.stdin.write(tail)
+                            self.proc.stdin.close()
+                        except Exception:
+                            pass
                         break
+
+                    with self._lock:
+                        n_avail = len(self.buf)
+                        if n_avail > self.max_keep_bytes:
+                            drop_n = n_avail - int(48000 * 2 * 1.2)
+                            # keep 20ms frame alignment
+                            drop_n -= drop_n % tick_bytes
+                            if drop_n > 0:
+                                del self.buf[:drop_n]
+                                self.dropped_sec += drop_n / (48000.0 * 2.0)
+                        take = min(len(self.buf), tick_bytes)
+                        chunk = bytes(self.buf[:take])
+                        del self.buf[:take]
+
+                    if len(chunk) < tick_bytes:
+                        self.underrun_ticks += 1
+                        chunk = chunk + b"\x00" * (tick_bytes - len(chunk))
                     try:
-                        self.proc.stdin.write(item)
-                    except (BrokenPipeError, OSError):
+                        self.proc.stdin.write(chunk)
+                    except Exception:
+                        self._stop.set()
                         break
-                try:
-                    self.proc.stdin.close()
-                except Exception:
-                    pass
+
+                    now = time.monotonic()
+                    if now - last_janitor > 15.0:
+                        last_janitor = now
+                        # Only remove .ts files older than 120s (never referenced by any live window).
+                        try:
+                            cutoff = now - 120.0
+                            for fn in os.listdir(self.out_dir):
+                                if fn.startswith("seg_") and fn.endswith(".ts"):
+                                    fp = os.path.join(self.out_dir, fn)
+                                    try:
+                                        if os.path.getmtime(fp) < cutoff:
+                                            os.remove(fp)
+                                    except OSError:
+                                        pass
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
-        self._wthread = threading.Thread(target=writer_loop, daemon=True)
-        self._wthread.start()
+        self._pacer_thread = threading.Thread(target=pacer_loop, daemon=True)
+        self._pacer_thread.start()
 
     def lan_ip(self):
         import socket
@@ -611,29 +802,21 @@ class HlsStreamer:
         return urls
 
     def push(self, pcm_bytes):
-        if self._stop.is_set():
+        if self._stop.is_set() or self._closing.is_set() or not pcm_bytes:
             return
-        try:
-            self.q.put_nowait(pcm_bytes)
+        with self._lock:
+            self.buf.extend(pcm_bytes)
             self.pushed_blocks += 1
-        except self._queue_mod.Full:
-            try:
-                self.q.get_nowait()
-                self.q.put_nowait(pcm_bytes)
-            except Exception:
-                pass
 
     def close(self):
+        if not self._closing.is_set():
+            self._closing.set()
+            if self._pacer_thread is not None:
+                self._pacer_thread.join(timeout=6.0)
         self._stop.set()
-        try:
-            self.q.put_nowait(None)
-        except Exception:
-            pass
-        if self._wthread is not None:
-            self._wthread.join(timeout=2.0)
         if self.proc is not None:
             try:
-                self.proc.wait(timeout=8)
+                self.proc.wait(timeout=10)
             except Exception:
                 try:
                     self.proc.kill()
@@ -645,8 +828,7 @@ class HlsStreamer:
                 self.httpd.server_close()
             except Exception:
                 pass
-        err_tail = " | ".join(list(self.err_lines)[-5:])
-        log(f"[HLS] 推流已结束（累计送编码 {self.pushed_blocks} 块）。ffmpeg 尾部信息：{err_tail}")
+        log(f"[HLS] 推流已结束（推入 {self.pushed_blocks} 块，欠载补静音 {self.underrun_ticks * 20}ms，积压裁剪 {self.dropped_sec:.1f}s）")
 
 
 def main():
@@ -670,7 +852,11 @@ def main():
     ap.add_argument("--hls-enable", type=int, default=0)
     ap.add_argument("--hls-port", type=int, default=47455)
     ap.add_argument("--hls-bitrate", default="128k", choices=["96k", "128k", "192k"])
-    ap.add_argument("--hls-seg-sec", type=float, default=1.0)
+    ap.add_argument("--hls-seg-sec", type=float, default=2.0)
+    ap.add_argument("--hls-profile", default="stable", choices=["fast", "stable", "ultra"])
+    ap.add_argument("--phrase-mode", type=int, default=0)
+    ap.add_argument("--phrase-hold-ms", type=int, default=800)
+    ap.add_argument("--phrase-max-ms", type=int, default=4000)
     args = ap.parse_args()
 
     import signal as _sig
@@ -716,8 +902,8 @@ def main():
     hls = None
     if int(getattr(args, "hls_enable", 0)) == 1:
         try:
-            hls = HlsStreamer(port=args.hls_port, bitrate=args.hls_bitrate, seg_sec=args.hls_seg_sec, list_size=4)
-            log(f"[HLS] 标准 M3U8（HLS）直播推流已启动：AAC {args.hls_bitrate}，分段 {args.hls_seg_sec}s，窗口 4 段（HLS 固有延迟约 2~4 秒）")
+            hls = HlsStreamer(port=args.hls_port, bitrate=args.hls_bitrate, seg_sec=args.hls_seg_sec, list_size=8, profile=args.hls_profile)
+            log(f"[HLS] 标准 M3U8（HLS）直播推流已启动：AAC {args.hls_bitrate}，档位 {args.hls_profile}（分段 {hls.seg_sec}s×窗口 {hls.list_size} 段，墙钟匀速喂流+不中途删片防 404）")
             for u in hls.describe_urls():
                 log(f"[HLS] 拉流地址（M3U8）：{u}")
         except Exception as e:
@@ -745,10 +931,9 @@ def main():
             cost_ms = (time.perf_counter() - t0) * 1000.0
             avg_cost_ms = cost_ms if n_blocks == 0 else (avg_cost_ms * 0.85 + cost_ms * 0.15)
             n_blocks += 1
-            out_pcm = np.clip(np.round(np.asarray(out, dtype=np.float32)[:n // 2] * 32767.0), -32768, 32767).astype("<i2")
-            if len(out_pcm) < n // 2:
-                out_pcm = np.pad(out_pcm, (0, n // 2 - len(out_pcm)))
-            payload = out_pcm.tobytes()
+            o_arr = np.asarray(out, dtype=np.float32).reshape(-1)
+            out_pcm = np.clip(np.round(o_arr * 32767.0), -32768, 32767).astype("<i2")
+            payload = out_pcm.tobytes() if out_pcm.size else b""
             if hls is not None:
                 hls.push(payload)
             conn.sendall(struct.pack(">i", len(payload)) + payload)
@@ -757,6 +942,9 @@ def main():
                 last_stat_t = now
                 rtf = (avg_cost_ms / 1000.0) / max(1e-6, (n / 2) / 48000.0)
                 stat = {"cost_ms": round(avg_cost_ms, 1), "rtf": round(rtf, 3), "block_ms": round(n / 2 / 48.0, 1), "blocks": n_blocks}
+                if getattr(engine, "phrase_mode", False):
+                    stat["phrase"] = 1
+                    stat["phrase_cost_ms"] = round(getattr(engine, "_ph_last_cost_ms", 0.0), 0)
                 vst = getattr(engine, "vad_stats", None)
                 if vst:
                     stat["vad"] = vst.get("state", "")
