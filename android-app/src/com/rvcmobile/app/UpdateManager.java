@@ -121,7 +121,9 @@ public final class UpdateManager {
     }
 
     private static ReleaseInfo fetchViaApi(String proxyPrefix) throws Exception {
-        String apiUrl = normalizeProxyPrefix(proxyPrefix).isEmpty() ? API_LATEST : (normalizeProxyPrefix(proxyPrefix) + API_LATEST);
+        String baseApi = normalizeProxyPrefix(proxyPrefix).isEmpty() ? API_LATEST : (normalizeProxyPrefix(proxyPrefix) + API_LATEST);
+        // Cache-buster query param so proxy edge caches never return an older cached /releases/latest tag.
+        String apiUrl = baseApi + (baseApi.contains("?") ? "&" : "?") + "cb=" + System.currentTimeMillis();
         HttpURLConnection c = openFollowing(apiUrl, 10000, 12000);
         try {
             int code = c.getResponseCode();
