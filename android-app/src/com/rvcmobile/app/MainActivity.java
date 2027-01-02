@@ -135,11 +135,29 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
         }
+        main.postDelayed(dlTicker, 500);
+        if (getIntent().getBooleanExtra("showDownloadProgress", false)) {
+            getIntent().removeExtra("showDownloadProgress");
+            showTab(7);
+            main.postDelayed(() -> showDownloadProgressDialog(), 300);
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra("showDownloadProgress", false)) {
+            intent.removeExtra("showDownloadProgress");
+            showTab(7);
+            main.postDelayed(() -> showDownloadProgressDialog(), 150);
+        }
     }
 
     @Override protected void onDestroy() {
         main.removeCallbacks(rtTicker);
         main.removeCallbacks(trainTicker);
+        main.removeCallbacks(dlTicker);
+        try { if (dlDialog != null && dlDialog.isShowing()) dlDialog.dismiss(); } catch (Throwable ignored) {}
         if (player != null) { try { player.release(); } catch (Throwable ignored) {} player = null; }
         if (bound && engine != null) { engine.removeListener(engineListener); unbindService(conn); bound = false; }
         super.onDestroy();
@@ -296,6 +314,10 @@ public class MainActivity extends Activity {
             it.setType("*/*");
             it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(it, 108);
+        });
+        addBtn(upd, "在线下载离线分卷（每个分卷可单独下载）", Ui.GREEN, () -> {
+            showTab(7);
+            main.postDelayed(() -> showBundlePickerDialog(), 200);
         });
         String tarStat = engine != null ? engine.localTarXzStatus() : "";
         upd.addView(Ui.text(this, tarStat.isEmpty() ? "从 GitHub Releases 下载 6 个 .tar.xz 分卷后，点上方按钮一次性多选这 6 个文件即可离线解包（无需全量 APK）。" : tarStat + "。解包完成后分卷原文件保留在下载目录不会被动。", 12, Ui.MUTED));
@@ -1630,7 +1652,19 @@ public class MainActivity extends Activity {
     }
 
     // ---- About & GitHub update (v1.0.20) ----
-    private TextView upStatusText, upNotesText, patchStatusText;
+    private TextView upStatusText, upNotesText, patchStatusText, dlStatusTv, bundleOnlineTv;
+    private AlertDialog dlDialog;
+    private android.widget.ProgressBar dlBar;
+    private TextView dlInfoTv;
+    private android.widget.Button dlPosBtn, dlNeuBtn, dlNegBtn;
+    private static final String BUNDLE_RELEASE_TAG = "v1.0.12";
+    private final Runnable dlTicker = new Runnable() {
+        @Override public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            onTickDownloadUi();
+            main.postDelayed(this, 600);
+        }
+    };
     private android.widget.EditText gpProxyEdit;
     private String upStatusStr = "尚未检查更新（通过 GitHub Releases 在线检查与下载）";
     private String upNotesStr = "";
@@ -1640,7 +1674,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.22"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.23"; }
     }
 
     private long currentVersionCode() {
@@ -1813,6 +1847,35 @@ public class MainActivity extends Activity {
         });
         cPatch.addView(Ui.text(this, "提示：补丁 zip 的文件名形如 RVCMobile-patch-vX.Y.Z.zip（排除了 ort-qnn-engine 加速引擎包）。应用后新启动的翻唱/训练立即使用新脚本；正在运行的实时变声需停止后重新开启一次以加载新脚本。", 12, Ui.MUTED));
         col.addView(cPatch);
+
+        LinearLayout cDl = Ui.card(this);
+        cDl.addView(Ui.title(this, "下载中心（后台下载 / 进度 / 暂停续传）"));
+        cDl.addView(Ui.text(this, "所有在线下载（更新 APK、脚本补丁 zip、离线环境分卷）都支持进度弹窗、点「隐藏」后台继续、通知栏实时进度条，以及暂停与继续断点续传。进度弹窗不能用返回键关闭，只能点取消或隐藏。", 12, Ui.MUTED));
+        dlStatusTv = Ui.text(this, "当前没有下载任务。", 13, Ui.TEXT);
+        dlStatusTv.setTextIsSelectable(true);
+        dlStatusTv.setContentDescription("当前下载任务实时进度");
+        cDl.addView(dlStatusTv);
+        fullBtn(cDl, "查看当前下载进度（重新弹出进度框）", Ui.GREEN, () -> showDownloadProgressDialog());
+        fullBtn(cDl, "暂停 / 继续当前下载（断点续传）", Color.parseColor("#25304A"), () -> {
+            DownloadService.Task t = DownloadService.sTask;
+            if (t == null) { toast("当前没有下载任务"); return; }
+            if (DownloadService.ST_RUNNING.equals(t.status)) DownloadService.sendAction(this, DownloadService.ACTION_PAUSE);
+            else if (DownloadService.ST_PAUSED.equals(t.status) || DownloadService.ST_FAILED.equals(t.status)) DownloadService.sendAction(this, DownloadService.ACTION_RESUME);
+            else toast("当前状态（" + DownloadService.stateLabel(t.status) + "）无需暂停/继续");
+        });
+        fullBtn(cDl, "取消当前下载", Color.parseColor("#A63B4F"), () -> DownloadService.sendAction(this, DownloadService.ACTION_CANCEL));
+        col.addView(cDl);
+
+        LinearLayout cBun = Ui.card(this);
+        cBun.addView(Ui.title(this, "离线环境分卷在线下载（每个分卷可单独下载）"));
+        cBun.addView(Ui.text(this, "装了精简/增量 APK 还没解包离线环境的用户：不必去浏览器手动下载 6 个大文件，在这里直接从 GitHub Releases 逐个下载 .tar.xz 分卷。每个分卷下载后自动核对内置官方大小和 SHA-256 并自动绑定到本地解包列表，累积下完所需分卷后去「环境」页点「解包 / 继续初始化（离线）」即可。", 12, Ui.MUTED));
+        bundleOnlineTv = Ui.text(this, bundleOnlineSummaryText(), 12, Ui.TEXT);
+        bundleOnlineTv.setTextIsSelectable(true);
+        bundleOnlineTv.setContentDescription("各离线分卷下载与绑定状态");
+        cBun.addView(bundleOnlineTv);
+        fullBtn(cBun, "选择单个分卷在线下载（6 选 1，逐个下载）", Ui.GREEN, () -> showBundlePickerDialog());
+        fullBtn(cBun, "前往「环境」页开始离线解包", Ui.ACCENT, () -> { showTab(0); toast("点击「解包 / 继续初始化（离线）」即可解包已下载绑定的分卷"); });
+        col.addView(cBun);
     }
 
     private void setUpStatus(String s) {
@@ -1912,81 +1975,285 @@ public class MainActivity extends Activity {
 
     private void startDownloadUpdate(UpdateManager.ReleaseInfo rel, UpdateManager.AssetInfo asset) {
         if (asset == null || asset.url == null) return;
-        final String proxy = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
-        final boolean fbDirect = prefs().getBoolean("upProxyFallback", true);
-        final int myT = ++upToken;
+        if (DownloadService.isActive()) {
+            toast("已有下载任务正在进行，请先在下载中心完成、暂停或取消");
+            showDownloadProgressDialog();
+            return;
+        }
+        String sumsUrl = UpdateManager.REPO_URL + "/releases/download/" + rel.tag + "/SHA256SUMS.txt";
+        for (UpdateManager.AssetInfo a : rel.assets) if ("SHA256SUMS.txt".equals(a.name)) sumsUrl = a.url;
+        DownloadService.Task t = new DownloadService.Task();
+        t.id = "apk-" + System.currentTimeMillis();
+        t.kind = "apk";
+        t.name = asset.name;
+        t.directUrl = asset.url;
+        t.proxyPrefix = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
+        t.fallbackDirect = prefs().getBoolean("upProxyFallback", true);
+        t.expectedSize = asset.size;
+        t.sumsUrl = sumsUrl;
+        File dir = getExternalFilesDir("updates");
+        if (dir == null) dir = new File(getFilesDir(), "updates");
+        if (!dir.exists()) dir.mkdirs();
+        t.outFile = new File(dir, asset.name);
+        t.partFile = new File(dir, asset.name + ".part");
         lastAsset = asset;
-        final String dlUrl = UpdateManager.applyProxy(asset.url, proxy);
-        setUpStatus("开始下载：" + asset.name + "\n线路：" + (proxy.isEmpty() ? "直连 GitHub" : ("代理 " + proxy)) + "\n地址：" + dlUrl);
-        new Thread(() -> {
-            File dir = getExternalFilesDir("updates");
-            if (dir == null) dir = new File(getFilesDir(), "updates");
-            if (!dir.exists()) dir.mkdirs();
-            File[] olds = dir.listFiles();
-            if (olds != null) for (File f : olds) { if (f.getName().endsWith(".apk") || f.getName().endsWith(".part")) try { f.delete(); } catch (Throwable ignored) {} }
+        DownloadService.startNew(this, t);
+        showDownloadProgressDialog();
+    }
 
-            final File out = new File(dir, asset.name);
-            final File part = new File(dir, asset.name + ".part");
-            try {
-                UpdateManager.Progress pg = (done, total) -> {
-                    if (myT != upToken) return;
-                    String s;
-                    if (total > 0) {
-                        int pct = (int) Math.min(100, done * 100L / total);
-                        s = String.format(java.util.Locale.US, "正在下载 %s：%d%%（%.2f / %.2f MB）", asset.name, pct, done / 1048576.0, total / 1048576.0);
-                    } else {
-                        s = String.format(java.util.Locale.US, "正在下载 %s：已下载 %.2f MB…", asset.name, done / 1048576.0);
-                    }
-                    setUpStatus(s);
-                };
-                try {
-                    UpdateManager.downloadToFile(dlUrl, part, asset.size, pg, () -> myT != upToken);
-                } catch (Exception firstErr) {
-                    if (proxy.isEmpty() || !fbDirect || myT != upToken) throw firstErr;
-                    setUpStatus("代理下载失败（" + firstErr.getMessage() + "），已按开关自动回退 GitHub 直连重试…");
-                    UpdateManager.downloadToFile(asset.url, part, asset.size, pg, () -> myT != upToken);
-                }
-                if (myT != upToken) { part.delete(); return; }
+    // ---- Unified download center UI (v1.0.23) ----
+    private String currentProxyPrefix() {
+        return UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
+    }
 
-                setUpStatus("下载完成，正在下载 SHA256SUMS.txt 并校验文件完整性…");
-                String sums = null;
-                for (UpdateManager.AssetInfo a : rel.assets) {
-                    if ("SHA256SUMS.txt".equals(a.name)) {
-                        try { sums = UpdateManager.fetchTextSmall(a.url, () -> myT != upToken); } catch (Exception ignored) {}
-                        if (sums == null && !proxy.isEmpty()) {
-                            try { sums = UpdateManager.fetchTextSmall(UpdateManager.applyProxy(a.url, proxy), () -> myT != upToken); } catch (Exception ignored) {}
-                        }
-                        break;
-                    }
-                }
-                if (sums == null && !rel.fromApi) {
-                    sums = UpdateManager.fetchTextSmall(UpdateManager.REPO_URL + "/releases/download/" + rel.tag + "/SHA256SUMS.txt", () -> myT != upToken);
-                }
-                String expected = UpdateManager.findSha256InSums(sums, asset.name);
-                String actual = UpdateManager.sha256OfFile(part);
-                if (expected != null && !expected.equalsIgnoreCase(actual)) {
-                    part.delete();
-                    throw new java.io.IOException("SHA-256 校验不一致（期望 " + expected + "，实际 " + actual + "），已删除损坏文件");
-                }
-                if (part.exists() && out.exists()) out.delete();
-                if (!part.renameTo(out)) {
-                    throw new java.io.IOException("临时文件重命名失败");
-                }
-                final String hashNote = expected != null ? "SHA-256 校验通过" : "（未获取到 SHA256SUMS 对应项，实际 SHA-256=" + actual + "）";
-                prefs().edit().putString("lastUpdateApkPath", out.getAbsolutePath()).apply();
-                if (myT != upToken) return;
-                setUpStatus("更新包已就绪，" + hashNote + "\n文件：" + out.getAbsolutePath() + "\n正在拉起系统安装器…");
-                runOnUiThread(() -> {
-                    if (myT != upToken) return;
-                    toast("下载与校验完成，即将打开安装界面（切勿卸载旧版）");
-                    installApkFile(out);
-                });
-            } catch (Exception e) {
-                try { part.delete(); } catch (Throwable ignored) {}
-                if (myT != upToken) return;
-                setUpStatus("下载/校验失败：" + e.getMessage() + "\n建议：点下方「复制更新包下载直链」，改用浏览器或下载工具下载后手动安装。");
+    private void onTickDownloadUi() {
+        DownloadService.Task t = DownloadService.sTask;
+        if (dlStatusTv != null) {
+            dlStatusTv.setText(t == null ? "当前没有下载任务。下载更新包、脚本补丁或离线分卷时会在这里实时显示进度。" : DownloadService.statusSummary(t));
+        }
+        if (bundleOnlineTv != null && currentTab == 7) bundleOnlineTv.setText(bundleOnlineSummaryText());
+        if (t != null && DownloadService.ST_SUCCESS.equals(t.status) && !t.uiHandled) {
+            t.uiHandled = true;
+            handleDownloadSuccess(t);
+        }
+        if (dlDialog != null && dlDialog.isShowing()) refreshDownloadDialog();
+    }
+
+    private void handleDownloadSuccess(final DownloadService.Task t) {
+        if (t.outFile == null) return;
+        if ("apk".equals(t.kind)) {
+            prefs().edit().putString("lastUpdateApkPath", t.outFile.getAbsolutePath()).apply();
+            toast("更新包下载与校验完成");
+            if (dlDialog != null && dlDialog.isShowing()) {
+                // User is watching the dialog: launch system installer directly as before.
+                installApkFile(t.outFile);
+            } else {
+                // Hidden background download: notification & About page offer install without surprise popups.
+                setUpStatus("更新包已下载完成并校验：" + t.outFile.getName() + "\n点「安装已下载的更新包」即可覆盖安装。");
             }
-        }, "rvc-download-update").start();
+        } else if ("patch".equals(t.kind)) {
+            prefs().edit().putString("lastPatchZipPath", t.outFile.getAbsolutePath()).apply();
+            try { if (dlDialog != null && dlDialog.isShowing()) dlDialog.dismiss(); } catch (Throwable ignored) {}
+            applyDownloadedPatchZip(t.outFile, t.shaVerified);
+        } else if ("bundle".equals(t.kind)) {
+            new Thread(() -> {
+                String bindMsg;
+                try {
+                    if (engine != null) bindMsg = engine.setLocalTarXzBundles(java.util.Collections.singletonList(android.net.Uri.fromFile(t.outFile)));
+                    else bindMsg = "已下载到 " + t.outFile.getAbsolutePath() + "（引擎未连接，请点「环境」页绑定本地分卷）";
+                } catch (Throwable e) { bindMsg = "自动绑定异常：" + e.getMessage(); }
+                final String msg = "分卷下载与 SHA-256 校验完成，并已自动绑定！\n" + bindMsg + "\n\n可继续点「继续下载下一分卷」逐个下载剩余分卷；所需分卷都绑定好后去「环境」页点「解包 / 继续初始化（离线）」。";
+                main.post(() -> {
+                    if (bundleOnlineTv != null) bundleOnlineTv.setText(bundleOnlineSummaryText());
+                    setUpStatus("离线分卷已就绪：" + t.name);
+                    toast("分卷 " + t.name + " 已下载并自动绑定");
+                    new AlertDialog.Builder(this).setTitle("分卷下载完成并已自动绑定").setMessage(msg)
+                            .setPositiveButton("继续下载下一分卷", (d, w) -> { if (dlDialog != null) dlDialog.dismiss(); showBundlePickerDialog(); })
+                            .setNegativeButton("去环境页解包", (d, w) -> { if (dlDialog != null) dlDialog.dismiss(); showTab(0); })
+                            .setNeutralButton("关闭", null).show();
+                });
+            }).start();
+        }
+    }
+
+    private void showDownloadProgressDialog() {
+        try {
+            if (dlDialog != null && dlDialog.isShowing()) { refreshDownloadDialog(); return; }
+            DownloadService.Task t = DownloadService.sTask;
+            if (t == null) { toast("当前没有下载任务"); return; }
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            int pad = (int) (18 * getResources().getDisplayMetrics().density);
+            box.setPadding(pad, pad / 3, pad, 0);
+            dlBar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            dlBar.setMax(1000);
+            box.addView(dlBar);
+            dlInfoTv = Ui.text(this, "", 13, Ui.TEXT);
+            dlInfoTv.setTextIsSelectable(true);
+            box.addView(dlInfoTv);
+            TextView hint = Ui.text(this, "提示：进度框不能用返回键关闭，只能点下方「取消」或「隐藏」。隐藏后可在「关于 → 下载中心」或通知栏查看进度，支持暂停与断点续传。", 11, Ui.MUTED);
+            box.addView(hint);
+            AlertDialog d = new AlertDialog.Builder(this)
+                    .setTitle("下载任务进度")
+                    .setView(box)
+                    .setCancelable(false)
+                    .setPositiveButton("暂停", null)
+                    .setNeutralButton("隐藏", null)
+                    .setNegativeButton("取消下载", null)
+                    .create();
+            d.show();
+            dlDialog = d;
+            dlPosBtn = d.getButton(AlertDialog.BUTTON_POSITIVE);
+            dlNeuBtn = d.getButton(AlertDialog.BUTTON_NEUTRAL);
+            dlNegBtn = d.getButton(AlertDialog.BUTTON_NEGATIVE);
+            if (dlPosBtn != null) dlPosBtn.setOnClickListener(v -> {
+                DownloadService.Task task = DownloadService.sTask;
+                if (task == null) return;
+                if (DownloadService.ST_RUNNING.equals(task.status)) DownloadService.sendAction(this, DownloadService.ACTION_PAUSE);
+                else if (DownloadService.ST_PAUSED.equals(task.status) || DownloadService.ST_FAILED.equals(task.status)) DownloadService.sendAction(this, DownloadService.ACTION_RESUME);
+                else if (DownloadService.ST_SUCCESS.equals(task.status)) {
+                    try { d.dismiss(); } catch (Throwable ignored) {}
+                    if ("apk".equals(task.kind) && task.outFile != null) installApkFile(task.outFile);
+                    else if ("bundle".equals(task.kind)) showBundlePickerDialog();
+                    else if (!task.uiHandled) { task.uiHandled = true; handleDownloadSuccess(task); }
+                }
+            });
+            if (dlNeuBtn != null) dlNeuBtn.setOnClickListener(v -> { try { d.dismiss(); } catch (Throwable ignored) {} toast("已隐藏进度框，下载在后台继续，可在「关于 → 下载中心」或通知栏查看"); });
+            if (dlNegBtn != null) dlNegBtn.setOnClickListener(v -> {
+                DownloadService.Task task = DownloadService.sTask;
+                if (task != null && (DownloadService.ST_RUNNING.equals(task.status) || DownloadService.ST_PAUSED.equals(task.status) || DownloadService.ST_VERIFYING.equals(task.status) || DownloadService.ST_FAILED.equals(task.status))) {
+                    DownloadService.sendAction(this, DownloadService.ACTION_CANCEL);
+                }
+                try { d.dismiss(); } catch (Throwable ignored) {}
+            });
+            refreshDownloadDialog();
+        } catch (Throwable e) {
+            toast("打开进度框失败：" + e.getMessage());
+        }
+    }
+
+    private void refreshDownloadDialog() {
+        DownloadService.Task t = DownloadService.sTask;
+        if (t == null || dlInfoTv == null) return;
+        long tot = t.total > 0 ? t.total : t.expectedSize;
+        if (dlBar != null) {
+            if (tot > 0 && (DownloadService.ST_RUNNING.equals(t.status) || DownloadService.ST_PAUSED.equals(t.status))) {
+                int p = (int) Math.min(1000, Math.max(0, t.downloaded * 1000L / tot));
+                dlBar.setProgress(p);
+            } else if (DownloadService.ST_SUCCESS.equals(t.status)) dlBar.setProgress(1000);
+            else dlBar.setProgress(0);
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("文件：").append(t.name == null ? "" : t.name).append("\n");
+        sb.append(DownloadService.statusSummary(t));
+        dlInfoTv.setText(sb.toString());
+        if (dlPosBtn != null) {
+            if (DownloadService.ST_RUNNING.equals(t.status)) { dlPosBtn.setVisibility(android.view.View.VISIBLE); dlPosBtn.setText("暂停"); }
+            else if (DownloadService.ST_PAUSED.equals(t.status)) { dlPosBtn.setVisibility(android.view.View.VISIBLE); dlPosBtn.setText("继续下载"); }
+            else if (DownloadService.ST_FAILED.equals(t.status)) { dlPosBtn.setVisibility(android.view.View.VISIBLE); dlPosBtn.setText("继续下载"); }
+            else if (DownloadService.ST_SUCCESS.equals(t.status)) { dlPosBtn.setVisibility(android.view.View.VISIBLE); dlPosBtn.setText("apk".equals(t.kind) ? "立即安装" : ("bundle".equals(t.kind) ? "下载下一分卷" : "关闭")); }
+            else dlPosBtn.setVisibility(android.view.View.GONE);
+        }
+        if (dlNeuBtn != null) dlNeuBtn.setText("隐藏");
+        if (dlNegBtn != null) {
+            dlNegBtn.setText(DownloadService.ST_SUCCESS.equals(t.status) || DownloadService.ST_CANCELED.equals(t.status) ? "关闭" : "取消下载");
+        }
+    }
+
+    private File bundleDir() {
+        File d = getExternalFilesDir("bundles");
+        if (d == null) d = new File(getFilesDir(), "bundles");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private boolean isBundleFileReady(org.json.JSONObject b) {
+        try {
+            File f = new File(bundleDir(), b.getString("file"));
+            return f.isFile() && f.length() == b.getLong("size");
+        } catch (Throwable t) { return false; }
+    }
+
+    private String bundleOnlineSummaryText() {
+        StringBuilder sb = new StringBuilder();
+        int ready = 0;
+        try {
+            java.util.List<org.json.JSONObject> bs = engine != null ? engine.getBundles() : new java.util.ArrayList<>();
+            if (bs.isEmpty()) return "正在读取内置分卷清单，请稍后刷新。";
+            for (org.json.JSONObject b : bs) {
+                boolean doneStage = engine != null && engine.isStageDone(b);
+                boolean localOk = isBundleFileReady(b);
+                if (doneStage) ready++;
+                String st = doneStage ? "已解包 ✔" : (localOk ? "已下载待解包 ✔" : "未下载");
+                DownloadService.Task cur = DownloadService.sTask;
+                if (cur != null && "bundle".equals(cur.kind) && b.getString("file").equals(cur.name) && DownloadService.ST_RUNNING.equals(cur.status)) {
+                    long tot = cur.total > 0 ? cur.total : b.getLong("size");
+                    st = "正在下载 " + String.format(java.util.Locale.US, "%.1f%%", cur.downloaded * 100.0 / Math.max(1, tot));
+                } else if (cur != null && "bundle".equals(cur.kind) && b.getString("file").equals(cur.name) && DownloadService.ST_PAUSED.equals(cur.status)) {
+                    st = "已暂停（已下载部分已保留，可断点续传）";
+                }
+                sb.append(st).append("  ").append(b.getString("file")).append("（")
+                  .append(String.format(java.util.Locale.US, "%.1f", b.getLong("size") / 1048576.0)).append(" MB）\n");
+            }
+            sb.append("\n已完成解包分卷 ").append(ready).append("/6 个。分卷文件下载保存在应用专属 bundles 目录，确认环境初始化成功后可自行清理以释放存储。");
+        } catch (Throwable t) { sb.append("状态读取异常：").append(t.getMessage()); }
+        return sb.toString().trim();
+    }
+
+    private void showBundlePickerDialog() {
+        try {
+            if (engine == null) { toast("引擎服务尚未连接，请稍候再试"); return; }
+            java.util.List<org.json.JSONObject> bs = engine.getBundles();
+            final java.util.List<org.json.JSONObject> list = new java.util.ArrayList<>(bs);
+            if (list.isEmpty()) { toast("内置分卷清单为空"); return; }
+            final String[] labels = new String[list.size()];
+            for (int i = 0; i < list.size(); i++) {
+                org.json.JSONObject b = list.get(i);
+                String st = (engine.isStageDone(b) ? "已解包" : (isBundleFileReady(b) ? "已下载到本地" : "未下载"));
+                labels[i] = "[" + st + "] " + b.getString("file") + "\n" + b.getString("desc") + "（" + String.format(java.util.Locale.US, "%.1f", b.getLong("size") / 1048576.0) + " MB）";
+            }
+            AlertDialog.Builder bld = new AlertDialog.Builder(this).setTitle("选择要下载的离线分卷（每次单独下载一个）");
+            bld.setItems(labels, (d, which) -> {
+                try { if (which >= 0 && which < list.size()) chooseBundleAction(list.get(which)); } catch (Throwable t2) { toast("选择分卷异常：" + t2.getMessage()); }
+            });
+            bld.setNegativeButton("取消", null);
+            bld.show();
+        } catch (Throwable t) { toast("打开分卷列表失败：" + t.getMessage()); }
+    }
+
+    private void chooseBundleAction(final org.json.JSONObject b) {
+        try {
+            final File f = new File(bundleDir(), b.getString("file"));
+            if (isBundleFileReady(b)) {
+                new AlertDialog.Builder(this).setTitle("该分卷已下载完整")
+                        .setMessage(f.getName() + " 已存在且大小匹配（" + b.getLong("size") + " 字节）。可直接绑定使用，或重新下载。")
+                        .setPositiveButton("直接绑定使用", (d, w) -> bindBundleFilesDirect(java.util.Collections.singletonList(f)))
+                        .setNegativeButton("重新下载", (d, w) -> startBundleDownloadTask(b, f))
+                        .setNeutralButton("取消", null).show();
+            } else {
+                startBundleDownloadTask(b, f);
+            }
+        } catch (Throwable t) { toast("处理分卷选择失败：" + t.getMessage()); }
+    }
+
+    private void startBundleDownloadTask(org.json.JSONObject b, File outF) {
+        try {
+            if (DownloadService.isActive()) {
+                toast("已有下载任务正在进行，请先完成、暂停或取消当前下载");
+                showDownloadProgressDialog();
+                return;
+            }
+            DownloadService.Task t = new DownloadService.Task();
+            t.id = "bundle-" + System.currentTimeMillis();
+            t.kind = "bundle";
+            t.name = b.getString("file");
+            t.directUrl = "https://github.com/myylxc/RVCMobile/releases/download/" + BUNDLE_RELEASE_TAG + "/" + t.name;
+            t.proxyPrefix = currentProxyPrefix();
+            t.fallbackDirect = prefs().getBoolean("upProxyFallback", true);
+            t.expectedSize = b.getLong("size");
+            t.expectedSha256 = b.getString("sha256");
+            t.outFile = outF;
+            t.partFile = new File(outF.getParentFile(), outF.getName() + ".part");
+            DownloadService.startNew(this, t);
+            showDownloadProgressDialog();
+        } catch (Throwable e) { toast("启动分卷下载失败：" + e.getMessage()); }
+    }
+
+    private void bindBundleFilesDirect(final java.util.List<File> files) {
+        new Thread(() -> {
+            String res;
+            try {
+                java.util.List<android.net.Uri> uris = new java.util.ArrayList<>();
+                for (File f : files) uris.add(android.net.Uri.fromFile(f));
+                res = engine != null ? engine.setLocalTarXzBundles(uris) : "引擎未连接";
+            } catch (Throwable e) { res = "绑定失败：" + e.getMessage(); }
+            final String msg = res;
+            main.post(() -> {
+                if (bundleOnlineTv != null) bundleOnlineTv.setText(bundleOnlineSummaryText());
+                toast("分卷绑定完成");
+                new AlertDialog.Builder(this).setTitle("本地离线分卷绑定结果").setMessage(msg).setPositiveButton("好的", null).show();
+            });
+        }).start();
     }
 
     private void installApkFile(File f) {
@@ -2103,70 +2370,30 @@ public class MainActivity extends Activity {
     }
 
     private void startDownloadPatchZip(UpdateManager.ReleaseInfo rel, UpdateManager.AssetInfo asset) {
-        if (upBusy) { toast("正在检查或下载中，如需重来请先点「取消」"); return; }
-        upBusy = true;
-        final int myT = ++upToken;
-        final String proxy = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
-        final boolean fbDirect = prefs().getBoolean("upProxyFallback", true);
-        final String dlUrl = UpdateManager.applyProxy(asset.url, proxy);
-        setPatchStatus("正在下载脚本补丁：" + asset.name + "\n线路：" + (proxy.isEmpty() ? "直连 GitHub" : ("代理 " + proxy)));
-        new Thread(() -> {
-            File dir = getExternalFilesDir("updates");
-            if (dir == null) dir = new File(getFilesDir(), "updates");
-            if (!dir.exists()) dir.mkdirs();
-            final File out = new File(dir, asset.name);
-            final File part = new File(dir, asset.name + ".part");
-            try {
-                UpdateManager.Progress pg = (done, total) -> {
-                    if (myT != upToken) return;
-                    String s = total > 0
-                            ? String.format(java.util.Locale.US, "正在下载补丁 %s：%d%%（%.0f / %.0f KB）", asset.name, (int) Math.min(100, done * 100L / total), done / 1024.0, total / 1024.0)
-                            : String.format(java.util.Locale.US, "正在下载补丁 %s：已下载 %.1f KB…", asset.name, done / 1024.0);
-                    setUpStatus(s);
-                };
-                try {
-                    UpdateManager.downloadToFile(dlUrl, part, asset.size, pg, () -> myT != upToken);
-                } catch (Exception firstErr) {
-                    if (proxy.isEmpty() || !fbDirect || myT != upToken) throw firstErr;
-                    setPatchStatus("代理下载补丁失败（" + firstErr.getMessage() + "），已按开关自动回退 GitHub 直连重试…");
-                    UpdateManager.downloadToFile(asset.url, part, asset.size, pg, () -> myT != upToken);
-                }
-                if (myT != upToken) { part.delete(); return; }
-
-                setUpStatus("补丁 zip 下载完成，正在核对官方 SHA256SUMS.txt…");
-                String sums = null;
-                for (UpdateManager.AssetInfo a : rel.assets) {
-                    if ("SHA256SUMS.txt".equals(a.name)) {
-                        try { sums = UpdateManager.fetchTextSmall(a.url, () -> myT != upToken); } catch (Exception ignored) {}
-                        if (sums == null && !proxy.isEmpty()) {
-                            try { sums = UpdateManager.fetchTextSmall(UpdateManager.applyProxy(a.url, proxy), () -> myT != upToken); } catch (Exception ignored) {}
-                        }
-                        break;
-                    }
-                }
-                if (sums == null && !rel.fromApi) {
-                    try { sums = UpdateManager.fetchTextSmall(UpdateManager.REPO_URL + "/releases/download/" + rel.tag + "/SHA256SUMS.txt", () -> myT != upToken); } catch (Exception ignored) {}
-                }
-                String expected = UpdateManager.findSha256InSums(sums, asset.name);
-                String actual = UpdateManager.sha256OfFile(part);
-                if (expected != null && !expected.equalsIgnoreCase(actual)) {
-                    part.delete();
-                    throw new java.io.IOException("补丁 zip 的 SHA-256 与官方清单不一致（期望 " + expected + "，实际 " + actual + "），已删除损坏文件");
-                }
-                if (out.exists()) out.delete();
-                if (!part.renameTo(out)) throw new java.io.IOException("补丁临时文件重命名失败");
-                prefs().edit().putString("lastPatchZipPath", out.getAbsolutePath()).apply();
-                if (myT != upToken) return;
-                applyDownloadedPatchZip(out, expected != null);
-            } catch (Exception e) {
-                try { part.delete(); } catch (Throwable ignored) {}
-                if (myT != upToken) return;
-                upBusy = false;
-                setPatchStatus("补丁下载/更新失败：" + e.getMessage());
-            } finally {
-                upBusy = false;
-            }
-        }, "rvc-download-patch").start();
+        if (asset == null || asset.url == null) return;
+        if (DownloadService.isActive()) {
+            toast("已有下载任务正在进行，请先在下载中心完成、暂停或取消");
+            showDownloadProgressDialog();
+            return;
+        }
+        String sumsUrl = UpdateManager.REPO_URL + "/releases/download/" + rel.tag + "/SHA256SUMS.txt";
+        for (UpdateManager.AssetInfo a : rel.assets) if ("SHA256SUMS.txt".equals(a.name)) sumsUrl = a.url;
+        DownloadService.Task t = new DownloadService.Task();
+        t.id = "patch-" + System.currentTimeMillis();
+        t.kind = "patch";
+        t.name = asset.name;
+        t.directUrl = asset.url;
+        t.proxyPrefix = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
+        t.fallbackDirect = prefs().getBoolean("upProxyFallback", true);
+        t.expectedSize = asset.size;
+        t.sumsUrl = sumsUrl;
+        File dir = getExternalFilesDir("updates");
+        if (dir == null) dir = new File(getFilesDir(), "updates");
+        if (!dir.exists()) dir.mkdirs();
+        t.outFile = new File(dir, asset.name);
+        t.partFile = new File(dir, asset.name + ".part");
+        DownloadService.startNew(this, t);
+        showDownloadProgressDialog();
     }
 
     private void applySavedPatchZip() {
