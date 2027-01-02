@@ -931,6 +931,7 @@ public class MainActivity extends Activity {
         m.put("pretrainG", pg); m.put("pretrainD", pd);
         m.put("stagePreprocess", stPre); m.put("stageF0", stF0); m.put("stageHubert", stHub);
         m.put("stageTrain", stTrain); m.put("stageIndex", stIdx);
+        m.put("dataloaderWorkers", trInt("trDlWorkers", 0, 0, 8));
         prefs().edit().putString("trExpName", expName).apply();
         engine.startTraining(m);
         toast("已启动官方训练任务：实验「" + expName + "」（详细进度见下方日志与上方状态卡）");
@@ -1028,6 +1029,7 @@ public class MainActivity extends Activity {
         trEdit(c3, "预处理切片并行进程数 workers（内存紧张设 1）", "trWorkers", "2", true, false);
         trEdit(c3, "切片长度秒数 seconds（官方默认 3.7，必须 > 0.3）", "trSeconds", "3.7", true, true);
         trEdit(c3, "索引构建并行数 workers（默认 4）", "trIndexWorkers", "4", true, false);
+        trEdit(c3, "训练 DataLoader 读取进程数 num_workers（默认 0 最稳：主进程读取，避开 /dev/shm 信号量权限限制；0 已修复训练启动失败）", "trDlWorkers", "0", true, false);
 
         final CheckBox cbLatest = Ui.check(this, "只保留最新 G/D 检查点（if_save_latest，官方默认开，省存储防撑爆空间）", prefs().getBoolean("trIfLatest", true));
         cbLatest.setContentDescription("只保留最新训练检查点开关");
@@ -1125,6 +1127,33 @@ public class MainActivity extends Activity {
         attachIntSeek(c1, "处理块长 ms（DSP 建议 60-100，方案 A 建议 120-240）", 300, rtBlockMs[0], p -> { rtBlockMs[0] = Math.max(40, p); return rtBlockMs[0] + " ms"; });
         col.addView(c1);
 
+        LinearLayout vadCard = Ui.card(this);
+        vadCard.addView(Ui.title(this, "模型变声·说话检测门控（VAD，仅方案 A 生效）"));
+        final CheckBox cbRtVad = Ui.check(this, "只把说话片段丢给模型变声，无人说话/静音段直接跳过模型推理（省算力防延迟堆积）", prefs().getBoolean("rtVadEnable", true));
+        cbRtVad.setContentDescription("开启说话检测门控，勾选后方案 A 只在检测到说话时调用模型");
+        cbRtVad.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("rtVadEnable", v).apply());
+        vadCard.addView(cbRtVad);
+        attachIntSeek(vadCard, "说话检测灵敏度（1 最迟钝~10 最灵敏，环境吵调小、声音轻调大）", 10, prefs().getInt("rtVadSens", 6), p -> {
+            int s2 = Math.max(1, p); prefs().edit().putInt("rtVadSens", s2).apply(); return s2 + " / 10"; });
+        attachIntSeek(vadCard, "句间停顿保持时间（停顿多久内仍连续送模型，避免一句话被切断，0~2000ms）", 40, Math.round(prefs().getInt("rtVadHoldMs", 700) / 50.0f), p -> {
+            int ms = p * 50; prefs().edit().putInt("rtVadHoldMs", ms).apply(); return ms + " ms"; });
+        final String[] vsmVals = {"mute", "pass"};
+        String[] vsmLabels = {"无人说话时输出：静音（默认，过滤底噪/呼吸声，最干净）", "无人说话时输出：原麦克风声音透传（保留环境原声）"};
+        String savedVsm = prefs().getString("rtVadSilenceMode", "mute");
+        Spinner vsmSpin = new Spinner(this);
+        ArrayAdapter<String> vsmAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, vsmLabels);
+        vsmAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        vsmSpin.setAdapter(vsmAd);
+        vsmSpin.setSelection("pass".equals(savedVsm) ? 1 : 0);
+        vsmSpin.setContentDescription("未检测到说话时的输出方式");
+        vsmSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) { prefs().edit().putString("rtVadSilenceMode", vsmVals[pos]).apply(); }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        vadCard.addView(vsmSpin);
+        vadCard.addView(Ui.text(this, "原理：纯轻量算法检测（10ms 帧能量 + 自适应噪声底 + 250~4000Hz 语音频段占比 + 过零率），不下载额外检测模型、不占额外内存，检测开销不到 1ms。静音块仍会把音频写入上下文缓存，所以下次开口时模型能立刻看到前文上下文；运行指标里会实时显示「说话推理中 / 静音跳过」和累计推理/跳过块数。关闭开关即恢复逐块连续推理原行为。方案 B（DSP）不受此门控影响。", 12, Ui.MUTED));
+        col.addView(vadCard);
+
         LinearLayout c2 = Ui.card(this);
         c2.addView(Ui.title(this, "输出、录音与权限"));
         rtMonitorBox = Ui.check(this, "开启本地扬声器/耳机耳返（外放容易啸叫，建议戴耳机）", prefs().getBoolean("rtMonitor", false));
@@ -1220,6 +1249,10 @@ public class MainActivity extends Activity {
         it.putExtra("formantSemi", formantS);
         it.putExtra("blockMs", modePos == 1 ? Math.max(100, blockMs) : Math.max(40, blockMs));
         it.putExtra("extraMs", 700);
+        it.putExtra("vadEnable", prefs().getBoolean("rtVadEnable", true));
+        it.putExtra("vadSensitivity", Math.max(1, prefs().getInt("rtVadSens", 6)));
+        it.putExtra("vadHoldMs", prefs().getInt("rtVadHoldMs", 700));
+        it.putExtra("vadSilenceMode", prefs().getString("rtVadSilenceMode", "mute"));
         it.putExtra("monitor", rtMonitorBox != null && rtMonitorBox.isChecked());
         it.putExtra("record", rtRecordBox == null || rtRecordBox.isChecked());
         it.putExtra("extStreamPort", port);

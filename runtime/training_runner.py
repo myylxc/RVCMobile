@@ -259,6 +259,7 @@ def main():
     ap.add_argument("--index-workers", type=int, default=4)
     ap.add_argument("--force-features", type=int, choices=(0, 1), default=0)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--dataloader-workers", type=int, default=0)
     ap.add_argument("--stage-preprocess", type=int, choices=(0, 1), default=1)
     ap.add_argument("--stage-f0", type=int, choices=(0, 1), default=1)
     ap.add_argument("--stage-hubert", type=int, choices=(0, 1), default=1)
@@ -298,6 +299,7 @@ def main():
     log(f"实验名={args.exp_name} | 版本={args.version} | 采样率={sr2} | 音高F0={'开(NSF)' if args.if_f0==1 else '关'} | batch_size={args.batch_size} | 总轮数={args.total_epoch} | 每{args.save_epoch}轮保存")
     log(f"本次计划执行 {len(plan)} 个阶段：{' → '.join(lbl for _, lbl in plan) if plan else '无（请勾选至少一个阶段）'}")
     log(f"训练线程={args.threads}，设备=纯 CPU（无显卡，官方自动使用 CPU 训练模式，不使用混合精度 FP16）")
+    log(f"数据加载器 DataLoader 工作进程 num_workers={args.dataloader_workers}（默认 0 为主进程直接读取，规避 Android proot /dev/shm SemLock 权限错误）")
     if args.stage_train:
         log("断点续训说明：官方 train.py 会自动寻找本实验目录下最新的 G_*/D_* 配对检查点（含 G_2333333 最新检查点），无需手动指定即可接着上次进度继续训练。")
 
@@ -348,7 +350,9 @@ def main():
                 if not pd:
                     log(f"提示：未找到官方底模 {cand_d}，本判别器将从头开始训练")
             log(f"预训练底模 G={'使用：'+pg if pg else '不使用（从零训练）'} | D={'使用：'+pd if pd else '不使用'}")
-            cmd = [py, "-u", "-m", "train.train", "-e", args.exp_name, "-sr", sr2,
+            entry_py = str(Path(__file__).resolve().parent / "train_official_entry.py")
+            cmd = [py, "-u", entry_py, "--dataloader-workers", str(max(0, args.dataloader_workers)),
+                   "-e", args.exp_name, "-sr", sr2,
                    "-bs", str(max(1, args.batch_size)), "-te", str(max(1, args.total_epoch)),
                    "-se", str(max(1, args.save_epoch)), "-l", str(args.if_latest), "-c", "0",
                    "-sw", str(args.save_every_weights), "-v", args.version,

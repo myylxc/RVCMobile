@@ -171,6 +171,11 @@ public class RealtimeVoiceService extends Service {
         boolean monitor = cfg.getBooleanExtra("monitor", false);
         boolean saveWav = cfg.getBooleanExtra("record", true);
         int extStreamPort = cfg.getIntExtra("extStreamPort", 0);
+        boolean vadEnable = cfg.getBooleanExtra("vadEnable", true);
+        int vadSensitivity = cfg.getIntExtra("vadSensitivity", 6);
+        int vadHoldMs = cfg.getIntExtra("vadHoldMs", 700);
+        String vadSilenceMode = cfg.getStringExtra("vadSilenceMode");
+        if (!"pass".equals(vadSilenceMode)) vadSilenceMode = "mute";
 
         try {
             EngineService eng = EngineService.sInstance;
@@ -222,6 +227,10 @@ public class RealtimeVoiceService extends Service {
             g.add("--extra-ms"); g.add(String.valueOf(extraMs));
             g.add("--crossfade-ms"); g.add("20");
             g.add("--threads"); g.add(String.valueOf(eng.getPrefs().getInt("threads", 8)));
+            g.add("--vad-enable"); g.add(("onnx".equals(mode) && vadEnable) ? "1" : "0");
+            g.add("--vad-sensitivity"); g.add(String.valueOf(vadSensitivity));
+            g.add("--vad-hold-ms"); g.add(String.valueOf(vadHoldMs));
+            g.add("--vad-silence-mode"); g.add(vadSilenceMode);
 
             ProcessBuilder pb = new ProcessBuilder(eng.buildProotArgs(g, "/opt/rvc/RVC"));
             Map<String, String> envMap = eng.prootOuterEnv();
@@ -252,7 +261,8 @@ public class RealtimeVoiceService extends Service {
                     String line;
                     while ((line = br.readLine()) != null) {
                         if (line.startsWith("RT_STAT ")) {
-                            try { JSONObject jo = new JSONObject(line.substring(8)); statsText = "单块计算 " + jo.optString("cost_ms") + "ms · RTF " + jo.optString("rtf") + "（已处理 " + jo.optString("blocks") + " 块）"; } catch (Throwable e2) { statsText = line.substring(8); }
+                            try { JSONObject jo = new JSONObject(line.substring(8)); statsText = "单块计算 " + jo.optString("cost_ms") + "ms · RTF " + jo.optString("rtf") + "（已处理 " + jo.optString("blocks") + " 块）"
+                                    + (jo.optString("vad", "").isEmpty() ? "" : " · " + jo.optString("vad") + "（累计推理 " + jo.optInt("vad_inferred") + " 块 / 跳过静音 " + jo.optInt("vad_skipped") + " 块）"); } catch (Throwable e2) { statsText = line.substring(8); }
                         } else if (line.startsWith("RT_LISTENING")) {
                             log("[实时变声] Python 引擎已监听本地端口 " + pyPort);
                         } else if (line.startsWith("RT_ERROR")) {

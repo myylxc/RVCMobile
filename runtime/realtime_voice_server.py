@@ -161,6 +161,74 @@ class StreamingPhaseVocoder:
         return out32
 
 
+class VoiceActivityGate:
+    """Lightweight pure-NumPy VAD (no extra model file, sub-millisecond overhead).
+
+    Combines per-10ms RMS dBFS with an adaptive noise floor, 250-4000 Hz speech band
+    energy ratio, zero-crossing rate, plus hangover hold_ms so brief pauses inside a
+    sentence are not cut into separate model calls.
+    """
+
+    def __init__(self, sr=48000, sensitivity=6, hold_ms=700):
+        self.sr = int(sr)
+        self.sens = max(1, min(10, int(sensitivity)))
+        self.hold_ms = max(0, min(5000, int(hold_ms)))
+        self.hold_samples = int(round(self.hold_ms * self.sr / 1000.0))
+        self.hop = int(self.sr * 0.01)  # 10 ms = 480 samples at 48 kHz
+        self.hann = np.hanning(self.hop).astype(np.float64)
+        freqs = np.fft.rfftfreq(self.hop, 1.0 / self.sr)
+        self.band = (freqs >= 250) & (freqs <= 4000)
+        self.non_dc = np.arange(len(freqs)) >= 2
+        self.noise_db = -58.0
+        self.samples_since_voice = 10 ** 9
+        self.ever_speech = False
+        self.active = False
+
+    def step(self, x48):
+        n = len(x48)
+        x = np.asarray(x48, dtype=np.float64).reshape(-1)
+        rms = float(np.sqrt(np.mean(x * x))) if n else 0.0
+        block_db = 20.0 * np.log10(rms + 1e-7)
+
+        db_margin = 19.0 - 1.4 * self.sens     # sens 6 -> 10.6 dB above noise floor
+        min_db = -62.0 + 2.0 * self.sens       # sens 6 -> -50 dBFS absolute floor
+        thresh_db = max(min_db, self.noise_db + db_margin)
+
+        nfr = max(1, n // self.hop)
+        voiced_cnt = 0
+        for i in range(nfr):
+            seg = x[i * self.hop:(i + 1) * self.hop]
+            if len(seg) < self.hop:
+                seg = np.pad(seg, (0, self.hop - len(seg)))
+            fr = float(np.sqrt(np.mean(seg * seg))) if self.hop else 0.0
+            fr_db = 20.0 * np.log10(fr + 1e-7)
+            if fr_db < thresh_db:
+                continue
+            zcr = float(np.mean(np.abs(np.diff(np.signbit(seg))))) if self.hop > 1 else 0.0
+            spec = np.abs(np.fft.rfft(seg * self.hann)) ** 2
+            band_e = float(np.sum(spec[self.band]))
+            tot_e = float(np.sum(spec[self.non_dc])) + 1e-9
+            band_ratio = band_e / tot_e
+            if band_ratio > 0.20 or zcr < 0.25:
+                voiced_cnt += 1
+            elif fr_db > thresh_db + 8.0:
+                voiced_cnt += 1
+
+        voiced_now = (voiced_cnt / float(nfr)) >= 0.25
+        if voiced_now:
+            self.samples_since_voice = 0
+            self.ever_speech = True
+        else:
+            self.samples_since_voice += n
+            # Adapt noise floor only during non-speech blocks so speech never lifts the floor.
+            self.noise_db = max(-78.0, min(-38.0, self.noise_db * 0.96 + min(max(block_db, -80.0), -30.0) * 0.04))
+
+        active = self.ever_speech and (voiced_now or self.samples_since_voice <= self.hold_samples)
+        changed = active != self.active
+        self.active = active
+        return active, block_db, thresh_db, changed
+
+
 class OnnxRealtimeRVC:
     """Official HuBERT + AstraF0 features feeding our dynamic ONNX synthesizer (CPU or QNN/NNAPI bridge)."""
 
@@ -223,7 +291,21 @@ class OnnxRealtimeRVC:
         dummy = np.zeros(3200, dtype=np.float32)
         self._infer_16k(dummy)
         self.hist_16k = np.zeros(0, dtype=np.float32)
+        self.vad_enable = int(getattr(args, "vad_enable", 0)) == 1
+        self.vad_silence_mode = str(getattr(args, "vad_silence_mode", "mute"))
+        if self.vad_silence_mode not in ("mute", "pass"):
+            self.vad_silence_mode = "mute"
+        self.vad_gate = VoiceActivityGate(sr=48000, sensitivity=int(getattr(args, "vad_sensitivity", 6)),
+                                         hold_ms=int(getattr(args, "vad_hold_ms", 700))) if self.vad_enable else None
+        self.vad_stats = None
         log("[实时A] 模型与合成会话预热完成")
+        if self.vad_enable:
+            self.vad_stats = {"state": "静音跳过", "skipped": 0, "inferred": 0, "db": -120.0}
+            log(f"[实时A-VAD] 说话检测门控已开启：纯算法检测（能量/噪声底/语音频段/过零率，零额外模型文件），"
+                f"灵敏度={self.vad_gate.sens}，停顿保持={self.vad_gate.hold_ms}ms，静音输出={self.vad_silence_mode}。"
+                "只把说话段与句内短停顿送模型，静音块直接跳过推理。")
+        else:
+            log("[实时A] 说话检测门控开关关闭：保持逐块连续送模型（原版行为）")
 
     def _infer_16k(self, audio16):
         torch, F, soxr = self.torch, self.F, self.soxr
@@ -270,22 +352,10 @@ class OnnxRealtimeRVC:
         pos = np.linspace(0, len(x) - 1, n_out)
         return np.interp(pos, np.arange(len(x)), x).astype(np.float32)
 
-    def process(self, x48):
-        b48 = len(x48)
-        b16 = int(round(b48 * 16000.0 / 48000.0))
-        b16_res = self._rs(x48.astype(np.float32), 48000, 16000)
-        if len(b16_res) != b16:
-            tmp = np.zeros(b16, dtype=np.float32)
-            tmp[:min(b16, len(b16_res))] = b16_res[:min(b16, len(b16_res))]
-            b16_res = tmp
-        prev_ctx = self.hist_16k[-self.extra_16k:] if len(self.hist_16k) else np.zeros(0, dtype=np.float32)
-        if len(prev_ctx) < self.extra_16k:
-            prev_ctx = np.pad(prev_ctx, (self.extra_16k - len(prev_ctx), 0))
-        self.hist_16k = np.concatenate([self.hist_16k, b16_res])
-        max_keep = self.extra_16k * 2
-        if len(self.hist_16k) > max_keep:
-            self.hist_16k = self.hist_16k[-max_keep:]
-        audio16 = np.concatenate([prev_ctx, b16_res])
+    def _model_block_from_ctx(self, b16_res):
+        b16 = len(b16_res)
+        b48 = int(round(b16 * 48000.0 / 16000.0))
+        audio16 = np.concatenate([self._last_prev_ctx, b16_res])
         out_full = self._infer_16k(audio16)
         # Slice portion corresponding to current new block [extra_16k .. extra_16k+b16] on tgt_sr timeline.
         head_ratio = self.tgt_sr / 16000.0
@@ -313,6 +383,56 @@ class OnnxRealtimeRVC:
         self.prev_out_tail = seg48[-max(xf, 32):].copy()
         return seg48
 
+    def process(self, x48):
+        b48 = len(x48)
+        b16 = int(round(b48 * 16000.0 / 48000.0))
+        b16_res = self._rs(x48.astype(np.float32), 48000, 16000)
+        if len(b16_res) != b16:
+            tmp = np.zeros(b16, dtype=np.float32)
+            tmp[:min(b16, len(b16_res))] = b16_res[:min(b16, len(b16_res))]
+            b16_res = tmp
+        prev_ctx = self.hist_16k[-self.extra_16k:] if len(self.hist_16k) else np.zeros(0, dtype=np.float32)
+        if len(prev_ctx) < self.extra_16k:
+            prev_ctx = np.pad(prev_ctx, (self.extra_16k - len(prev_ctx), 0))
+        self.hist_16k = np.concatenate([self.hist_16k, b16_res])
+        max_keep = self.extra_16k * 2
+        if len(self.hist_16k) > max_keep:
+            self.hist_16k = self.hist_16k[-max_keep:]
+        self._last_prev_ctx = prev_ctx
+
+        if not self.vad_enable:
+            return self._model_block_from_ctx(b16_res)
+
+        active, db, thresh_db, changed = self.vad_gate.step(x48)
+        if active:
+            if changed:
+                log(f"[实时A-VAD] 检测到说话，开始送模型推理（块能量 {db:.1f} dBFS，阈值 {thresh_db:.1f} dBFS）")
+            seg48 = self._model_block_from_ctx(b16_res)
+            self.vad_stats["state"] = "说话推理中"
+            self.vad_stats["inferred"] = int(self.vad_stats.get("inferred", 0)) + 1
+        else:
+            # Skip model inference completely on non-speech blocks.
+            target = x48.astype(np.float32).copy() if self.vad_silence_mode == "pass" else np.zeros(b48, dtype=np.float32)
+            xf = min(self.crossfade_48k * 2, b48 // 4)
+            if changed and xf > 8 and len(self.prev_out_tail) >= xf:
+                # Smooth transition from last emitted model output to silence or passthrough.
+                t = np.linspace(0.0, np.pi * 0.5, xf, dtype=np.float32)
+                target[:xf] = self.prev_out_tail[-xf:] * np.cos(t) + target[:xf] * np.sin(t)
+            # Gentle 10ms fade-in on first muted block after speech so no step click:
+            seg48 = target[:b48]
+            if len(seg48) < b48:
+                seg48 = np.pad(seg48, (0, b48 - len(seg48)))
+            if not np.any(self.prev_out_tail) or self.vad_silence_mode == "pass":
+                self.prev_out_tail = seg48[-max(xf, 32):].copy()
+            else:
+                self.prev_out_tail = np.zeros(max(xf, 32), dtype=np.float32)
+            self.vad_stats["state"] = "静音跳过"
+            self.vad_stats["skipped"] = int(self.vad_stats.get("skipped", 0)) + 1
+            if changed:
+                log(f"[实时A-VAD] 说话段结束（超过 {self.vad_gate.hold_ms}ms 保持窗），静音段跳过模型推理（累计跳过 {self.vad_stats['skipped']} 块）")
+        self.vad_stats["db"] = round(db, 1)
+        return seg48
+
 
 ACTIVE_CONN = None
 
@@ -331,6 +451,10 @@ def main():
     ap.add_argument("--extra-ms", type=int, default=700)
     ap.add_argument("--crossfade-ms", type=int, default=20)
     ap.add_argument("--threads", type=int, default=int(os.environ.get("RVC_CPU_THREADS", "8")))
+    ap.add_argument("--vad-enable", type=int, default=0)
+    ap.add_argument("--vad-sensitivity", type=int, default=6)
+    ap.add_argument("--vad-hold-ms", type=int, default=700)
+    ap.add_argument("--vad-silence-mode", default="mute", choices=["mute", "pass"])
     args = ap.parse_args()
 
     import signal as _sig
@@ -405,7 +529,13 @@ def main():
                 last_stat_t = now
                 rtf = (avg_cost_ms / 1000.0) / max(1e-6, (n / 2) / 48000.0)
                 stat = {"cost_ms": round(avg_cost_ms, 1), "rtf": round(rtf, 3), "block_ms": round(n / 2 / 48.0, 1), "blocks": n_blocks}
-                log("RT_STAT " + json.dumps(stat))
+                vst = getattr(engine, "vad_stats", None)
+                if vst:
+                    stat["vad"] = vst.get("state", "")
+                    stat["vad_skipped"] = int(vst.get("skipped", 0))
+                    stat["vad_inferred"] = int(vst.get("inferred", 0))
+                    stat["vad_db"] = vst.get("db", 0.0)
+                log("RT_STAT " + json.dumps(stat, ensure_ascii=False))
     except Exception as e:
         log(f"RT_ERROR 运行异常：{e}")
     finally:

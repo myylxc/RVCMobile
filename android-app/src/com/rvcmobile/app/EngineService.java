@@ -1422,7 +1422,7 @@ public class EngineService extends Service {
 
     /** Copies bundled Python pipeline scripts from APK assets into rootfs so thin updates refresh scripts too. */
     public void syncRuntimeScripts() {
-        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py", "export_hubert_onnx.py", "training_runner.py"};
+        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py", "export_hubert_onnx.py", "training_runner.py", "train_official_entry.py"};
         File dir = new File(rootfs, "opt/rvc/scripts");
         dir.mkdirs();
         byte[] buf = new byte[16384];
@@ -1782,6 +1782,7 @@ public class EngineService extends Service {
                     guest.add(intFlags[i]); guest.add(String.valueOf(((Number) params.getOrDefault(intKeys[i], intDefs[i])).intValue()));
                 }
                 guest.add("--seconds"); guest.add(String.valueOf(params.getOrDefault("seconds", 3.7f)));
+                guest.add("--dataloader-workers"); guest.add(String.valueOf(((Number) params.getOrDefault("dataloaderWorkers", 0)).intValue()));
                 guest.add("--threads"); guest.add(String.valueOf(getPrefs().getInt("threads", defaultThreads())));
 
                 ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
