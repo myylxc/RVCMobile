@@ -1,5 +1,14 @@
 ## v1.0.29（versionCode 30，2027-01-02）
 
+## v1.0.31（versionCode 32，2027-01-02）
+
+- **修复「分离」页选择音频后点「试听原声」提示文件不存在**：原 `sepInputHost` 误拼为 `rvc-rootfs/mnt/rvc/inputs`（真实目录为 `filesDir/shared/inputs`），现统一通过 `EngineService.getInputAudioFile()` 解析真实路径，并自动修正旧版残留在偏好设置里的错误路径。
+- **修复 4 分轨/长音频 ONNX 分离退出码 137（signal 9 被系统 OOM 杀掉）**：
+  - 重叠累加器改为磁盘映射 `numpy.memmap` 分块流式读写，222 秒以上歌曲的 4 轨累加不再占用数百 MB 堆内存；完成后自动清理临时映射文件。
+  - ONNX Runtime 关闭 CPU 内存池驻留（`enable_cpu_mem_arena=False`）与权重预打包（`session.disable_prepacking=1`），显著降低 Demucs 等大模型图优化与多轮推理峰值内存。
+  - WAV/FLAC 写出改为 10 秒分块流式编码（`sf.SoundFile`），「伴奏（非人声合并）」与残差轨同样分块流式合成，不生成整曲大数组副本。
+- **4 分轨波形 ONNX 音轨标签修正与增强**：按官方 Demucs 顺序 `[鼓组, 贝斯, 其他, 人声]` 命名（不再把第 1 路鼓组误标为人声）；额外自动输出按非人声合并的「伴奏（非人声合并）」并把「人声」「伴奏（非人声合并）」排在结果列表最前；支持同名 yaml/json 通过 `stems` 列表自定义音轨顺序。单输出波形模型自动补充互补残差轨。
+
 ## v1.0.30（versionCode 31，2027-01-02）
 
 - **支持导入并运行 ONNX 音色模型与 ONNX 分离模型**：

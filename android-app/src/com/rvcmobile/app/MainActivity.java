@@ -1483,6 +1483,7 @@ public class MainActivity extends Activity {
         sepInputStored = prefs().getString("sepInputStored", "");
         sepInputDisp = prefs().getString("sepInputDisp", "");
         sepInputHost = prefs().getString("sepInputHost", "");
+        if (!sepInputStored.isEmpty() && engine != null) sepInputHost = engine.getInputAudioFile(sepInputStored).getAbsolutePath();
         sepResultsSig = "";
 
         LinearLayout c1 = Ui.card(this);
@@ -1494,7 +1495,20 @@ public class MainActivity extends Activity {
         Button pickB = Ui.button(this, "选择音频", Ui.ACCENT);
         pickB.setOnClickListener(v -> { Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT); it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("audio/*"); startActivityForResult(it, REQ_SEP_AUDIO); });
         Button origB = Ui.button(this, "试听原声", Color.parseColor("#25304A"));
-        origB.setOnClickListener(v -> { if (sepInputHost.isEmpty()) toast("请先选择音频"); else playFile(sepInputHost, "原始音频"); });
+        origB.setOnClickListener(v -> {
+            if (engine != null && sepInputStored != null && !sepInputStored.isEmpty()) {
+                sepInputHost = engine.getInputAudioFile(sepInputStored).getAbsolutePath();
+            }
+            if (sepInputHost.isEmpty() || !new File(sepInputHost).isFile()) {
+                if (!sepInputStored.isEmpty() && engine != null) {
+                    File realF = engine.getInputAudioFile(sepInputStored);
+                    if (realF.isFile()) { playFile(realF.getAbsolutePath(), "原始音频"); return; }
+                }
+                toast("原音频文件已不存在，请重新选择音频");
+            } else {
+                playFile(sepInputHost, "原始音频");
+            }
+        });
         r1.addView(pickB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         r1.addView(origB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         c1.addView(r1);
@@ -1629,7 +1643,7 @@ public class MainActivity extends Activity {
             StringBuilder osb = new StringBuilder();
             osb.append("ONNX 分离模型：").append(m.optString("onnx", "")).append(ok ? "（已就绪）" : "（未找到文件）").append("\n");
             osb.append("类型识别：").append(sepTypeSpin != null && sepTypeSpin.getSelectedItemPosition() >= 0 && "mdx".equals(sepTypeVals[sepTypeSpin.getSelectedItemPosition()]) ? "手动指定 MDX 频谱模型" : (sepTypeSpin != null && sepTypeSpin.getSelectedItemPosition() >= 0 && "waveform".equals(sepTypeVals[sepTypeSpin.getSelectedItemPosition()]) ? "手动指定波形直出模型" : "自动按 ONNX 输入形状识别（4D 频谱=MDX，3D/2D 音频=波形模型）")).append("\n");
-            osb.append("音轨输出：MDX 模型导出「主输出」与「残差伴奏/人声」两轨（文件名含 Inst 时主输出判为伴奏，否则判为人声，残差自动互补）；波形多输出模型按模型输出音轨逐轨保存。\n");
+            osb.append("音轨输出：MDX 模型导出「主输出」与「残差」两轨（文件名含 Inst 时主输出判为伴奏，否则判为人声）；波形模型支持多路输出与 4 分轨（默认顺序 [鼓组, 贝斯, 其他, 人声]，自动额外合成「伴奏（非人声合并）」，也可在同名 yaml/json 用 stems 列表指定顺序）。已采用磁盘映射低内存模式，长音频不易被系统 OOM 杀死。\n");
             osb.append("旁车参数（可选）：若同时导入同名 .yaml / .json（放在模型同目录），自动读取 n_fft/dim_f/dim_t/hop_length/compensate/sample_rate 等参数。");
             sepModelInfoTv.setText(osb.toString());
             return;
@@ -1826,7 +1840,7 @@ public class MainActivity extends Activity {
                     try {
                         String stored = engine.copyUriToSharedInputs(u, "sep_in");
                         sepInputStored = stored; sepInputDisp = disp;
-                        sepInputHost = new File(new File(getFilesDir(), "rvc-rootfs/mnt/rvc/inputs"), stored).getAbsolutePath();
+                        sepInputHost = (engine != null ? engine.getInputAudioFile(stored) : new File(new File(getFilesDir(), "shared/inputs"), stored)).getAbsolutePath();
                         prefs().edit().putString("sepInputStored", stored).putString("sepInputDisp", disp).putString("sepInputHost", sepInputHost).apply();
                         main.post(() -> { if (sepInputTv != null) sepInputTv.setText("已选音频：" + disp + "\n（可点右侧「试听原声」核对）"); });
                     } catch (Throwable t) {
@@ -2055,7 +2069,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.30"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.31"; }
     }
 
     private long currentVersionCode() {

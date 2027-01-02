@@ -2041,6 +2041,11 @@ return out;
         return ortBridge;
     }
 
+    /** Real host path of an imported separation input audio file (under sharedDir/inputs, bound to guest /mnt/rvc/inputs). */
+    public File getInputAudioFile(String storedName) {
+        return new File(new File(sharedDir, "inputs"), safeName(storedName == null ? "" : storedName));
+    }
+
     public File getOnnxModelsDir() {
         File d = new File(sharedDir, "onnx_models");
         d.mkdirs();
