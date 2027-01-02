@@ -57,6 +57,8 @@ public final class UpdateManager {
             c.setReadTimeout(readMs);
             c.setRequestProperty("User-Agent", "RVCMobile-Updater/1.0 (Android; +https://github.com/myylxc/RVCMobile)");
             c.setRequestProperty("Accept", "*/*");
+            c.setUseCaches(false);
+            c.setRequestProperty("Cache-Control", "no-cache");
             int code = c.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");
@@ -95,6 +97,13 @@ public final class UpdateManager {
             try { return fetchViaApi(p); } catch (Exception e) { lastErr = e; }
         }
         try { return fetchViaApi(""); } catch (Exception e) { lastErr = e; }
+        // Fallback: try known API-capable community proxies to obtain full asset list & sizes
+        // (handles direct API 403 rate-limit and user proxy like gh.monlor.com that only serves files).
+        String[] apiFallbackProxies = {"https://gh-proxy.com/", "https://gh-proxy.org/", "https://edgeone.gh-proxy.org/"};
+        for (String ap : apiFallbackProxies) {
+            if (ap.equals(p)) continue;
+            try { return fetchViaApi(ap); } catch (Exception e) { lastErr = e; }
+        }
         try {
             ReleaseInfo info = fetchViaPageRedirect(!p.isEmpty() ? p : "");
             info.notes = "（GitHub API 暂时访问失败，已通过" + (!p.isEmpty() ? "代理" : "网页直连") + "跳转识别最新版本：" + tagShort(info.tag) + "）\n\n" + info.notes;
@@ -192,6 +201,8 @@ public final class UpdateManager {
         c.setConnectTimeout(10000);
         c.setReadTimeout(10000);
         c.setRequestProperty("User-Agent", "RVCMobile-Updater/1.0");
+        c.setUseCaches(false);
+        c.setRequestProperty("Cache-Control", "no-cache");
         return c;
     }
 

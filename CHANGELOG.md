@@ -12,6 +12,7 @@
   - 以上 4 个代理均在 VM 实测下载 v1.0.19 APK 且 **SHA-256 与官方包完全一致**；未收录实测连不上的 `ghproxy.com`/`ghfast.top` 等。
   - **官方 `SHA256SUMS.txt` 优先直连 GitHub 获取**（失败才试代理），严格用官方哈希校验代理下载的 APK 防篡改/缓存错包；带「代理失败自动回退直连重试」独立开关（默认开）。API 检测在设置代理时也支持代理 API（对不支持 API 的代理自动回退直连/网页跳转）。
   - 「复制更新包下载直链」按钮可改用浏览器/下载工具下载。
+  - 加强 API 兜底链：当直连 API 被限流（403 rate limit）或所选代理不支持 API 时，自动尝试内置的 API 型代理（gh-proxy.com / gh-proxy.org / edgeone.gh-proxy.org）获取完整附件列表与文件大小，全失败再回退网页跳转解析；请求禁用缓存。
 
 ## v1.0.19（versionCode 20，2027-01-02）—— 麦克风通道选择 + 攒句整段变声 + 根治 M3U8 反复播放失败
 - **输入麦克风音源选择**：普通 `MIC`、通话降噪通道 `VOICE_COMMUNICATION`、原始直录 `UNPROCESSED`（失败回退 MIC，不强制改 AudioManager 模式）。
