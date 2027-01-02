@@ -1,3 +1,9 @@
+## v1.0.24（versionCode 25，2027-01-02）—— 离线分卷迁移到固定专用 Release `offline-env`，以后发版免重挂
+
+- 6 个离线环境 `.tar.xz` 分卷统一迁移至仓库 Releases 列表中单独建立的固定分卷包 **`offline-env`（离线环境分卷包）**，下载地址固定为 `https://github.com/myylxc/RVCMobile/releases/download/offline-env/<文件名>`，长期不再变动；以后发布任何新版本软件都**不需要再把约 3 GB 的环境分卷重复挂载到新版本 Release 下**。
+- 该 `offline-env` Release 带有 GitHub「Pre-release（预发布）」标记（仅作分类用途，分卷内容与正式版完全同源、SHA-256 与 App 内置 `bundles.json` 一致）。这样 GitHub 的 `/releases/latest` 接口与网页跳转（App「检测更新」的数据源）仍只指向最新**正式版**软件，分卷仓库永远不会抢占软件更新检查。
+- App 内「关于 → 离线环境分卷在线下载」与「环境 → 在线下载离线分卷」的下载地址已从 `/releases/latest/download/` 改为固定 `releases/download/offline-env/<文件名>`，继续支持代理前缀、失败自动回退直连、HTTP Range 断点续传、暂停/继续、大小与内置官方 SHA-256 强校验以及下载完成后自动绑定本地分卷列表。
+
 ## v1.0.23（versionCode 24，2027-01-02）—— 统一下载中心：进度弹窗、后台通知栏进度、暂停/继续断点续传、在线逐卷下载离线分卷
 
 - **新增前台下载服务 `DownloadService`（`dataSync` 类型）与统一进度对话框**：不论是下载精简 APK 更新包、zip 脚本补丁，还是在线下载离线环境 `.tar.xz` 分卷，全部走同一套下载任务与进度 UI。
