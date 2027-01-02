@@ -2044,6 +2044,14 @@ return out;
             deleteQuietly(new File(getFilesDir(), "patch_overlay/opt/rvc/scripts"));
             getPrefs().edit().putInt("scriptSyncVer", 11).apply();
         }
+        // v1.0.34: one-time cleanup of stale overlay separation scripts so a newer APK's fixed scripts are not overwritten by old hot-update files.
+        if (getPrefs().getInt("scriptBundleRev", 0) < 35) {
+            File ovDir = new File(getFilesDir(), "patch_overlay/opt/rvc/scripts");
+            deleteQuietly(new File(ovDir, "separate_tool.py"));
+            deleteQuietly(new File(ovDir, "onnx_sep_tool.py"));
+            deleteQuietly(new File(ovDir, "cover_separate_step.py"));
+            getPrefs().edit().putInt("scriptBundleRev", 35).apply();
+        }
         applyScriptOverlay(new File(getFilesDir(), "patch_overlay/opt/rvc/scripts"), dir);
         // Keep official pipeline.py synced with configurable low_vram segment duration (reads RVC_LOW_VRAM_SEG_SEC).
         if (hasAsset("runtime/pipeline.py")) {

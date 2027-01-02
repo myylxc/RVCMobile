@@ -88,7 +88,7 @@ def write_track(path, audio_ch_first, sample_rate, fmt, extra_blocks=None):
             rvc_root = "/opt/rvc/RVC"
             if rvc_root not in sys.path:
                 sys.path.insert(0, rvc_root)
-            from tools.pymss_webui import _write_audio
+            _write_audio = _import_pymss_webui()._write_audio
             _write_audio(str(tmp), np.asarray(a, dtype=np.float32).T, sr, fmt)
         if not tmp.is_file() or tmp.stat().st_size == 0:
             raise RuntimeError(f"音频编码没有生成有效文件：{out.name}")
@@ -127,7 +127,7 @@ def write_sum_track(path, memmaps, idx_list, sample_rate, fmt):
             rvc_root = "/opt/rvc/RVC"
             if rvc_root not in sys.path:
                 sys.path.insert(0, rvc_root)
-            from tools.pymss_webui import _write_audio
+            _write_audio = _import_pymss_webui()._write_audio
             total = np.zeros((n_ch, n_samples), dtype=np.float32)
             for i in idx_list:
                 total += np.asarray(memmaps[i], dtype=np.float32)
@@ -178,6 +178,17 @@ def _cfg_get(cfg, *keys, default=None):
                 if k in sd and sd[k] is not None:
                     return sd[k]
     return default
+
+
+def _import_pymss_webui():
+    """Import tools.pymss_webui without letting its module-level argparse reject CLI args."""
+    import importlib
+    saved_argv = sys.argv
+    try:
+        sys.argv = [saved_argv[0] if saved_argv else "onnx_sep_tool.py"]
+        return importlib.import_module("tools.pymss_webui")
+    finally:
+        sys.argv = saved_argv
 
 
 def _rss_mb():

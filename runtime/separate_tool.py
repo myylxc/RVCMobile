@@ -142,6 +142,17 @@ def stem_label(stem, all_keys):
     return stem
 
 
+def import_pymss_webui():
+    """Import tools.pymss_webui safely: its top-level argparse must not see our CLI flags."""
+    import importlib
+    saved_argv = sys.argv
+    try:
+        sys.argv = [saved_argv[0] if saved_argv else "separate_tool.py"]
+        return importlib.import_module("tools.pymss_webui")
+    finally:
+        sys.argv = saved_argv
+
+
 def run_separation(args):
     th = max(1, min(64, args.threads))
     for k in ("OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -170,7 +181,8 @@ def run_separation(args):
     model_type = resolve_model_type(args.model_type, ckpt, yml)
     print(f"[分离] 权重：{ckpt.name} | 配置：{yml.name} | model_type={model_type}", flush=True)
 
-    from tools.pymss_webui import AUDIO_PARAMS, _write_audio
+    _pw = import_pymss_webui()
+    AUDIO_PARAMS, _write_audio = _pw.AUDIO_PARAMS, _pw._write_audio
     from pymss import MSSeparator, load_audio
 
     out_dir = Path(args.out_dir)

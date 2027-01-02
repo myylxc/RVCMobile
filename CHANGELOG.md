@@ -1,3 +1,9 @@
+## v1.0.34（versionCode 35）
+
+- 修复 PyTorch 分离模型（如 `model_bs_roformer_ep_368_sdr_12.9628.ckpt`）一启动就报 `unrecognized arguments` 退出码 2：`tools.pymss_webui` 在导入模块时执行顶层 `argparse.parse_args()`，误吞了 `separate_tool.py` 的 `--input/--ckpt` 参数。现新增 `import_pymss_webui()` 在导入期间临时替换 `sys.argv` 并在导入后完整恢复。
+- 一并修复同一根因影响的 ONNX 分离 mp3/m4a 导出（`write_track` 与 `write_sum_track` 中的 `_write_audio` 导入）以及 AI 翻唱配套分离步骤 `cover_separate_step.py`。
+- 修复升级安装新 APK 后旧的热更新 `patch_overlay` 脚本会覆盖新包内 `separate_tool.py` / `onnx_sep_tool.py` / `cover_separate_step.py` 的隐患：首次启动新版本时自动清理这三项的旧 overlay 文件。
+
 ## v1.0.33（versionCode 34）
 
 - ONNX 分离内存深度优化与分段处理：

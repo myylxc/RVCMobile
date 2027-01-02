@@ -32,7 +32,14 @@ def main():
         pass
     print(f"[分离] PyTorch 线程数：{torch.get_num_threads()}", flush=True)
 
-    from tools.pymss_webui import MODEL_BY_ID, MSSTBatchSeparator
+    import sys as _sys, importlib as _importlib
+    _argv_bak = _sys.argv
+    try:
+        _sys.argv = [_argv_bak[0] if _argv_bak else "cover_separate_step.py"]
+        _pw = _importlib.import_module("tools.pymss_webui")
+    finally:
+        _sys.argv = _argv_bak
+    MODEL_BY_ID, MSSTBatchSeparator = _pw.MODEL_BY_ID, _pw.MSSTBatchSeparator
 
     spec = MODEL_BY_ID[args.model_id]
     work = Path(args.work_dir)
