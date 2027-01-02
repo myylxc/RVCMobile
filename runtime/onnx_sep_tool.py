@@ -180,20 +180,101 @@ def _cfg_get(cfg, *keys, default=None):
     return default
 
 
-def create_session(onnx_path, threads):
+def _rss_mb():
+    try:
+        for ln in open("/proc/self/status"):
+            if ln.startswith("VmRSS:"):
+                return int(ln.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def create_session(onnx_path, threads, graph_opt="off", low_mem=True):
     import onnxruntime as ort
     so = ort.SessionOptions()
     so.intra_op_num_threads = max(1, int(threads))
     so.inter_op_num_threads = 1
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    # Crucial on mobile LMK: avoid arena retaining large intermediates and avoid ~2x weight RAM prepacking
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    # Eliminate both major sources of multi-hundred-MB static/preallocated buffers in ORT:
     so.enable_cpu_mem_arena = False
+    so.enable_mem_pattern = False
+    if graph_opt == "off":
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    elif graph_opt == "basic":
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    else:
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     try:
-        so.add_session_config_entry("session.disable_prepacking", "1")
+        so.add_session_config_entry("session.disable_prepacking", "1" if low_mem else "0")
     except Exception:
         pass
     sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
     return sess
+
+
+class AudioStream:
+    """Streams stereo [2, count] float32 blocks from disk without holding the whole song in RAM."""
+    def __init__(self, path, target_sr, scratch_dir):
+        self.sf = None
+        self.tmp_path = None
+        self.sr = int(target_sr)
+        self.total = 0
+        self.ch = 2
+        try:
+            cand = sf.SoundFile(str(path), mode="r")
+            if int(cand.samplerate) == int(target_sr) and int(cand.channels) >= 1:
+                self.sf = cand
+                self.total = int(len(cand))
+                self.ch = int(cand.channels)
+            else:
+                cand.close()
+        except Exception:
+            self.sf = None
+        if self.sf is None:
+            arr, sr2 = load_audio_stereo(path, target_sr)
+            self.sr = int(sr2)
+            tmp_wav = Path(scratch_dir) / f".in_decoded_{os.getpid()}.wav"
+            sf.write(str(tmp_wav), np.asarray(arr, dtype=np.float32).T, self.sr, subtype="FLOAT", format="WAV")
+            del arr
+            self.tmp_path = tmp_wav
+            self.sf = sf.SoundFile(str(tmp_wav), mode="r")
+            self.total = int(len(self.sf))
+            self.ch = int(self.sf.channels)
+
+    def read_block(self, start, count):
+        start = max(0, int(start))
+        count = int(count)
+        out = np.zeros((2, count), dtype=np.float32)
+        if start >= self.total or count <= 0:
+            return out
+        avail = min(count, self.total - start)
+        try:
+            self.sf.seek(start)
+            data = self.sf.read(avail, dtype="float32", always_2d=True)  # [frames, ch]
+            if data.shape[0] > 0:
+                arr = data.T
+                if arr.shape[0] == 1:
+                    arr = np.concatenate([arr, arr], axis=0)
+                arr = arr[:2]
+                got = min(arr.shape[1], avail)
+                out[:, :got] = arr[:, :got]
+        except Exception as e:
+            print(f"[ONNX分离] 音频块读取警告 start={start}: {e}", flush=True)
+        return out
+
+    def close(self):
+        try:
+            if self.sf is not None:
+                self.sf.close()
+        except Exception:
+            pass
+        self.sf = None
+        if self.tmp_path is not None:
+            try:
+                Path(self.tmp_path).unlink()
+            except Exception:
+                pass
 
 
 def detect_family(sess):
@@ -354,36 +435,47 @@ def _match_len(arr, target_len):
     return arr
 
 
-def separate_waveform(sess, input_name, mix, args, cfg, scratch_dir):
+def separate_waveform(sess, input_name, stream, args, cfg, scratch_dir, sr_used):
     inp_list = sess.get_inputs()
     inp = [i for i in inp_list if i.name == input_name][0] if input_name else inp_list[0]
     sh = list(inp.shape)
     is_mono = len(sh) == 3 and sh[1] == 1
-    chunk_len = int(args.chunk_size or _cfg_get(cfg, "chunk_size", "segment_samples", default=0) or 0)
-    if chunk_len <= 0 and len(sh) >= 3 and isinstance(sh[-1], int) and sh[-1] > 1024:
+    is_static_len = len(sh) >= 3 and isinstance(sh[-1], int) and int(sh[-1]) > 1024
+    seg_sec = float(args.seg_sec or 0.0)
+    if is_static_len:
         chunk_len = int(sh[-1])
-    if chunk_len <= 0:
-        chunk_len = 352800
-    overlap = min(max(float(args.overlap if args.overlap is not None else 0.25), 0.0), 0.9)
-    step = max(1, int(chunk_len * (1.0 - overlap)))
-    n_total = mix.shape[1]
+        if seg_sec > 0 and abs(seg_sec * sr_used - chunk_len) > sr_used * 0.25:
+            print(f"[ONNX分离] 该模型输入长度固定为 {chunk_len} 样本（约 {chunk_len/sr_used:.1f} 秒），单次图长度由模型锁定；已启用关闭内存计划+顺序执行+禁用图融合的低内存模式降低峰值。", flush=True)
+    else:
+        chunk_len = int(seg_sec * sr_used) if seg_sec > 0 else int(4.0 * sr_used)
+        chunk_len = max(16384, chunk_len)
+        print(f"[ONNX分离] 动态输入模型按 {chunk_len/sr_used:.2f} 秒分段（{chunk_len} 样本/段）逐段推理", flush=True)
+
+    overlap = min(max(float(args.overlap if args.overlap is not None else 0.25), 0.0), 0.85)
+    # Avoid tiny/negative step
+    step = max(1024, int(chunk_len * (1.0 - overlap)))
+    n_total = int(stream.total)
     win1d = np.maximum(np.hanning(chunk_len).astype(np.float32), 1e-4) if overlap != 0 else np.ones(chunk_len, dtype=np.float32)
 
     stems_mm = None
-    div_mm = np.memmap(str(Path(scratch_dir) / f".wf_div_{os.getpid()}.dat"), dtype="float32", mode="w+", shape=(n_total,))
-    div_mm[:] = 0
     div_path = Path(scratch_dir) / f".wf_div_{os.getpid()}.dat"
+    div_mm = np.memmap(str(div_path), dtype="float32", mode="w+", shape=(n_total,))
+    div_mm[:] = 0
     stems_path = Path(scratch_dir) / f".wf_stems_{os.getpid()}.dat"
     num_stems = None
     out_names = [o.name for o in sess.get_outputs()]
     starts = list(range(0, max(1, n_total), step))
+    # Ensure final tail block reaches exact end
+    if starts and starts[-1] + chunk_len < n_total and starts[-1] != (n_total - step if n_total > step else 0):
+        last_s = max(0, n_total - chunk_len)
+        if last_s > starts[-1]:
+            starts.append(last_s)
     total = len(starts)
+    print(f"[ONNX分离] 共 {n_total/sr_used:.1f} 秒，将分 {total} 段顺序处理", flush=True)
 
     for idx, st in enumerate(starts):
         cur = min(chunk_len, n_total - st)
-        part = mix[:, st:st + cur]
-        if cur < chunk_len:
-            part = np.concatenate([part, np.zeros((part.shape[0], chunk_len - cur), dtype=np.float32)], axis=1)
+        part = stream.read_block(st, chunk_len)  # already zero-padded to chunk_len
         if is_mono or len(sh) == 2:
             mono1 = ((part[0] + part[1]) * 0.5).astype(np.float32)
             feed_arr = mono1[None, None, :] if is_mono else mono1[None, :]
@@ -396,7 +488,7 @@ def separate_waveform(sess, input_name, mix, args, cfg, scratch_dir):
             num_stems = len(parsed)
             stems_mm = np.memmap(str(stems_path), dtype="float32", mode="w+", shape=(num_stems, 2, n_total))
             stems_mm[:] = 0
-            print(f"[ONNX分离] 波形模型识别到 {num_stems} 路输出音轨，chunk={chunk_len} 样本（磁盘映射低内存模式）", flush=True)
+            print(f"[ONNX分离] 模型输出 {num_stems} 路音轨（磁盘映射流式累加）", flush=True)
         for s_i in range(num_stems):
             st_wav = parsed[min(s_i, len(parsed) - 1)]
             if st_wav.shape[0] == 1 and not is_mono:
@@ -407,11 +499,13 @@ def separate_waveform(sess, input_name, mix, args, cfg, scratch_dir):
             stems_mm[s_i, :, st:st + cur] += seg * win1d[None, :cur]
         div_mm[st:st + cur] += win1d[:cur]
         del parsed
-        if (idx + 1) % 10 == 0 or idx == total - 1:
+        # Print progress every chunk (or every 2 for very long runs) so UI status updates live
+        if idx % 2 == 0 or idx == total - 1:
+            print(f"[ONNX分离] 进度 {idx + 1}/{total} 段", flush=True)
+        if (idx + 1) % 15 == 0:
             stems_mm.flush()
-            print(f"[ONNX分离] 进度 {idx + 1}/{total} 块", flush=True)
+            div_mm.flush()
 
-    # Normalize memmap in place chunk by chunk
     for s in range(0, n_total, 441000):
         e = min(n_total, s + 441000)
         d = np.maximum(np.asarray(div_mm[s:e]), 1e-6)
@@ -419,11 +513,11 @@ def separate_waveform(sess, input_name, mix, args, cfg, scratch_dir):
             stems_mm[s_i, :, s:e] /= d[None, :]
     stems_mm.flush()
     div_mm.flush()
+    print(f"[ONNX分离] 全部分段推理完成，当前进程 RSS 约 {_rss_mb():.0f} MB（不含后续编码峰值）", flush=True)
     del div_mm
     gc.collect()
     try: div_path.unlink()
     except Exception: pass
-    # Keep stems_path alive via returned handles; caller cleans after writing tracks
     return stems_mm, stems_path
 
 
@@ -461,6 +555,9 @@ def main():
     ap.add_argument("--n-fft", type=int, default=0)
     ap.add_argument("--hop-size", type=int, default=0)
     ap.add_argument("--chunk-size", type=int, default=0)
+    ap.add_argument("--seg-sec", type=float, default=2.0)
+    ap.add_argument("--graph-opt", default="off", choices=["off", "basic", "all"])
+    ap.add_argument("--low-mem", type=int, default=1)
     ap.add_argument("--threads", type=int, default=int(os.environ.get("RVC_CPU_THREADS", "4")))
     ap.add_argument("--result-json", required=True)
     args = ap.parse_args()
@@ -483,7 +580,7 @@ def main():
 
     cfg = load_sidecar_config(args.onnx, args.config)
     sr = int(_cfg_get(cfg, "sample_rate", "sr", default=44100) or 44100)
-    sess = create_session(args.onnx, th)
+    sess = create_session(args.onnx, th, graph_opt=args.graph_opt, low_mem=(int(args.low_mem) != 0))
     family = args.family
     in_name = sess.get_inputs()[0].name
     if family == "auto":
@@ -498,14 +595,17 @@ def main():
                 break
     print(f"[ONNX分离] 加载模型：{onnx_p.name} | family={family} | 输入={in_name} shape={sess.get_inputs()[0].shape}", flush=True)
 
-    mix, sr_used = load_audio_stereo(args.input, sr)
-    print(f"[ONNX分离] 音频读取完成：{mix.shape[1] / sr_used:.1f} 秒 @ {sr_used} Hz", flush=True)
+    sr_used = sr
+    mix = None
+    stream = None
     items = []
     scratch_to_clean = []
     mm_to_release = []
 
     try:
         if family == "mdx":
+            mix, sr_used = load_audio_stereo(args.input, sr)
+            print(f"[ONNX分离] 音频读取完成：{mix.shape[1] / sr_used:.1f} 秒 @ {sr_used} Hz", flush=True)
             primary_mm, mix_t, compensate, mdx_scratch = separate_mdx(sess, in_name, mix, args, cfg, str(out_dir))
             mm_to_release.append(primary_mm)
             # Residual written streaming without materializing full residual in RAM:
@@ -537,7 +637,9 @@ def main():
             scratch_to_clean += [resid_mm_p, out_dir / f".mdx_prim_{os.getpid()}.dat"]
             scratch_to_clean.append(Path(str(mdx_scratch[1])))
         else:
-            stems_mm, stems_path = separate_waveform(sess, in_name, mix, args, cfg, str(out_dir))
+            stream = AudioStream(args.input, sr, str(out_dir))
+            print(f"[ONNX分离] 音频流式读取就绪：{stream.total / sr_used:.1f} 秒 @ {sr_used} Hz（不整曲载入内存）", flush=True)
+            stems_mm, stems_path = separate_waveform(sess, in_name, stream, args, cfg, str(out_dir), sr_used)
             mm_to_release.append(stems_mm)
             n_stems = stems_mm.shape[0]
             # Determine stem keys
@@ -580,7 +682,8 @@ def main():
                 ns = stems_mm.shape[2]
                 for bs in range(0, ns, 441000):
                     be = min(ns, bs + 441000)
-                    rmm[:, bs:be] = mix[:, bs:be] - np.asarray(stems_mm[0][:, bs:be], dtype=np.float32)
+                    mblk = stream.read_block(bs, be - bs)
+                    rmm[:, bs:be] = mblk - np.asarray(stems_mm[0][:, bs:be], dtype=np.float32)
                 rmm.flush()
                 p2 = write_track(out_dir / f2, rmm, sr_used, args.format)
                 items.append({"stem": "伴奏", "label": "伴奏（残差）", "fileName": f2, "size": p2.stat().st_size})
@@ -616,6 +719,11 @@ def main():
             mm_to_release.clear()
             scratch_to_clean.append(stems_path)
     finally:
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
         gc.collect()
         for p in scratch_to_clean:
             try:

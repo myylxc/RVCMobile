@@ -1433,58 +1433,99 @@ return out;
         acquireWake();
         notifyChanged();
 
+        final double onnxSegSec = Double.parseDouble(getPrefs().getString("sepOnnxSegSec", "2"));
+        final int onnxFirstThreads = Math.max(1, Math.min(th, 2));
         new Thread(() -> {
             Process p = null;
             int code = -1;
             String tail = "";
             try {
-                String weightsGuest = "/opt/rvc/RVC/assets/pymss_weights/";
-                List<String> guest = new ArrayList<>();
-                if (isOnnxSep) {
-                    String fam = ("mdx".equals(modelTypeOverride) || "waveform".equals(modelTypeOverride)) ? modelTypeOverride : "auto";
-                    java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/onnx_sep_tool.py",
-                            "--input", "/mnt/rvc/inputs/" + inName,
-                            "--onnx", "/mnt/rvc/onnx_sep_models/" + onnxSepName,
-                            "--family", fam,
-                            "--out-dir", guestOut,
-                            "--format", fmt,
-                            "--name-prefix", basePrefix,
-                            "--overlap", String.valueOf(overlap > 0 ? overlap : 0.25),
-                            "--threads", String.valueOf(th),
-                            "--result-json", guestOut + "/result.json");
-                } else {
-                    java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/separate_tool.py",
-                            "--input", "/mnt/rvc/inputs/" + inName,
-                            "--ckpt", weightsGuest + ckF,
-                            "--yaml", weightsGuest + yF,
-                            "--model-type", mt,
-                            "--out-dir", guestOut,
-                            "--format", fmt,
-                            "--name-prefix", basePrefix,
-                            "--overlap-size", String.valueOf(overlap),
-                            "--batch-size", String.valueOf(batch),
-                            "--threads", String.valueOf(th),
-                            "--result-json", guestOut + "/result.json");
-                }
-                ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
-                pb.directory(hostOutDir);
-                pb.redirectErrorStream(true);
-                pb.environment().putAll(prootOuterEnv());
-                p = pb.start();
-                sepProcess = p;
-                log("开始独立分离：模型=" + (isOnnxSep ? onnxSepName + "（ONNX）" : ckF + "，配置=" + yF));
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        final String ln = line.trim();
-                        if (!ln.isEmpty()) {
-                            log(ln);
-                            tail = (tail + "\n" + ln).length() > 1600 ? (tail + "\n" + ln).substring(Math.max(0, (tail + "\n" + ln).length() - 1600)) : (tail + "\n" + ln);
-                            if (ln.startsWith("[分离]")) sepStatus = ln;
+                int maxAttempts = isOnnxSep ? 2 : 1;
+                for (int attempt = 0; attempt < maxAttempts; attempt++) {
+                    if (sepCancel) { code = -2; break; }
+                    StringBuilder tStr = new StringBuilder();
+                    List<String> guest = new ArrayList<>();
+                    if (isOnnxSep) {
+                        boolean retryUltra = attempt > 0;
+                        String fam = ("mdx".equals(modelTypeOverride) || "waveform".equals(modelTypeOverride)) ? modelTypeOverride : "auto";
+                        int useThreads = retryUltra ? 1 : onnxFirstThreads;
+                        double useSegSec = retryUltra ? Math.min(1.0, onnxSegSec > 0 ? onnxSegSec : 1.0) : onnxSegSec;
+                        double useOverlap = retryUltra ? 0.15 : (overlap > 0 ? overlap : 0.25);
+                        java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/onnx_sep_tool.py",
+                                "--input", "/mnt/rvc/inputs/" + inName,
+                                "--onnx", "/mnt/rvc/onnx_sep_models/" + onnxSepName,
+                                "--family", fam,
+                                "--out-dir", guestOut,
+                                "--format", fmt,
+                                "--name-prefix", basePrefix,
+                                "--overlap", String.valueOf(useOverlap),
+                                "--threads", String.valueOf(useThreads),
+                                "--seg-sec", String.valueOf(useSegSec),
+                                "--graph-opt", "off",
+                                "--low-mem", "1",
+                                "--result-json", guestOut + "/result.json");
+                        String msg = retryUltra
+                            ? "首次运行被系统内存回收（137），自动切换【单线程 + 超低内存分段重试】…"
+                            : ("开始低内存分段分离（" + useThreads + " 线程，分段 " + useSegSec + " 秒）…");
+                        sepStatus = msg;
+                        updateNotification(msg);
+                        log(msg);
+                        notifyChanged();
+                    } else {
+                        String weightsGuest = "/opt/rvc/RVC/assets/pymss_weights/";
+                        java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/separate_tool.py",
+                                "--input", "/mnt/rvc/inputs/" + inName,
+                                "--ckpt", weightsGuest + ckF,
+                                "--yaml", weightsGuest + yF,
+                                "--model-type", mt,
+                                "--out-dir", guestOut,
+                                "--format", fmt,
+                                "--name-prefix", basePrefix,
+                                "--overlap-size", String.valueOf(overlap),
+                                "--batch-size", String.valueOf(batch),
+                                "--threads", String.valueOf(th),
+                                "--result-json", guestOut + "/result.json");
+                    }
+                    ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
+                    pb.directory(hostOutDir);
+                    pb.redirectErrorStream(true);
+                    pb.environment().putAll(prootOuterEnv());
+                    p = pb.start();
+                    sepProcess = p;
+                    if (!isOnnxSep) log("开始独立分离：模型=" + ckF + "，配置=" + yF);
+                    long lastProgMs = 0;
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            final String ln = line.trim();
+                            if (!ln.isEmpty()) {
+                                log(ln);
+                                tStr.append(ln).append('\n');
+                                if (tStr.length() > 1600) tStr.delete(0, tStr.length() - 1200);
+                                if (ln.startsWith("[分离]")) {
+                                    sepStatus = ln;
+                                    notifyChanged();
+                                } else if (ln.startsWith("[ONNX分离] 进度")) {
+                                    sepStatus = ln;
+                                    long nowMs = System.currentTimeMillis();
+                                    if (nowMs - lastProgMs > 2500) { lastProgMs = nowMs; updateNotification(ln); }
+                                    notifyChanged();
+                                }
+                            }
                         }
                     }
+                    code = p.waitFor();
+                    tail = tStr.toString();
+                    sepProcess = null;
+                    if (sepCancel) { code = -2; break; }
+                    if (!(isOnnxSep && code == 137 && attempt == 0)) break;
+                    // Clean partial temp files before retry attempt
+                    try {
+                        for (File tmpf : hostOutDir.listFiles()) {
+                            if (tmpf.getName().startsWith(".wf_") || tmpf.getName().startsWith(".mdx_") || tmpf.getName().startsWith(".tmp_") || tmpf.getName().startsWith(".in_decoded")) tmpf.delete();
+                        }
+                    } catch (Throwable ignored) {}
                 }
-                code = p.waitFor();
             } catch (Throwable t) {
                 log("分离异常：" + t.getMessage());
                 tail = String.valueOf(t.getMessage());
@@ -1515,11 +1556,25 @@ return out;
                 } else {
                     sepStatus = "分离完成！共 " + files.size() + " 个音轨（用时见上方日志）。可逐个试听或保存，也可一键全部存到 Music/RVCMobile。";
                 }
+            } else if (code == 137) {
+                StringBuilder cleanMsg = new StringBuilder();
+                for (String l : tail.split("\n")) {
+                    if (l.contains("libmpg123") || l.contains("skip_junk")) continue;
+                    if (!l.trim().isEmpty()) cleanMsg.append(l.trim()).append(" ");
+                }
+                sepStatus = "分离失败（退出码 137 = 运行内存不足被系统回收）：已尝试自动单线程低内存重试仍超限。可在「分离」页把分段时长改为 1秒 再试，或先清理手机后台大内存应用后重跑。"
+                        + (cleanMsg.length() > 0 ? "\n最后日志：" + cleanMsg.substring(Math.max(0, cleanMsg.length() - 180)) : "");
             } else {
-                String lastLine = tail.replaceAll("\\s+", " ").trim();
-                if (lastLine.length() > 220) lastLine = lastLine.substring(lastLine.length() - 220);
-                sepStatus = "分离失败（退出码 " + code + (sepCancel ? "，已手动取消" : "") + "）：" + lastLine;
+                StringBuilder cleanMsg = new StringBuilder();
+                for (String l : tail.split("\n")) {
+                    if (l.contains("libmpg123") || l.contains("skip_junk")) continue;
+                    if (!l.trim().isEmpty()) cleanMsg.append(l.trim()).append(" ");
+                }
+                String lastLine = cleanMsg.toString().trim();
+                if (lastLine.length() > 260) lastLine = lastLine.substring(lastLine.length() - 260);
+                sepStatus = "分离失败（退出码 " + code + "）：" + lastLine;
             }
+            updateNotification(sepStatus);
             log(sepStatus);
             notifyChanged();
         }, "rvc-separate").start();

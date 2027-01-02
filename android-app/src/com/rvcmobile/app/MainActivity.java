@@ -1509,8 +1509,21 @@ public class MainActivity extends Activity {
                 playFile(sepInputHost, "原始音频");
             }
         });
+        Button stopOrigB = Ui.button(this, "停止试听", Color.parseColor("#7A3345"));
+        stopOrigB.setContentDescription("停止播放原声音频");
+        stopOrigB.setOnClickListener(v -> {
+            if (player != null) {
+                try { player.stop(); } catch (Throwable ignored) {}
+                try { player.release(); } catch (Throwable ignored) {}
+                player = null;
+                toast("已停止播放");
+            } else {
+                toast("当前没有正在播放的音频");
+            }
+        });
         r1.addView(pickB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         r1.addView(origB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        r1.addView(stopOrigB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         c1.addView(r1);
         col.addView(c1);
 
@@ -1553,6 +1566,26 @@ public class MainActivity extends Activity {
             @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
         });
         c2.addView(sepTypeSpin);
+
+        c2.addView(Ui.text(this, "ONNX 分离分段时长（调小可降低单次推理内存占用）：", 12, Ui.MUTED));
+        final Spinner onnxSegSpin = new Spinner(this);
+        onnxSegSpin.setContentDescription("ONNX 分离分段时长选择，降低单次推理内存占用");
+        final String[] segLabels = {"2秒分段（省内存，默认）", "1秒分段（最省内存）", "4秒分段（均衡）", "8秒分段（大段）", "自动（模型默认块长）"};
+        final String[] segVals = {"2", "1", "4", "8", "0"};
+        ArrayAdapter<String> sa = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, segLabels);
+        sa.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        onnxSegSpin.setAdapter(sa);
+        String savedSeg = prefs().getString("sepOnnxSegSec", "2");
+        int si = java.util.Arrays.asList(segVals).indexOf(savedSeg);
+        onnxSegSpin.setSelection(si >= 0 ? si : 0);
+        onnxSegSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> p, android.view.View v, int pos, long id) {
+                prefs().edit().putString("sepOnnxSegSec", segVals[pos]).apply();
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        c2.addView(onnxSegSpin);
+        c2.addView(Ui.text(this, "说明：对输入长度不固定的波形模型按所选秒数切小段送模型；对固定输入长度（如 7.8 秒）的模型，单次长度由模型锁定，程序会自动关闭 ORT 内存计划/内存池并改用顺序执行压低峰值，若首次被系统以 137 杀掉还会自动用单线程再重试一次。", 12, Ui.MUTED));
 
         c2.addView(Ui.text(this, "导出音频格式（手机端推荐 wav，无损且通用）：", 12, Ui.MUTED));
         sepFmtSpin = new Spinner(this);
@@ -1643,7 +1676,7 @@ public class MainActivity extends Activity {
             StringBuilder osb = new StringBuilder();
             osb.append("ONNX 分离模型：").append(m.optString("onnx", "")).append(ok ? "（已就绪）" : "（未找到文件）").append("\n");
             osb.append("类型识别：").append(sepTypeSpin != null && sepTypeSpin.getSelectedItemPosition() >= 0 && "mdx".equals(sepTypeVals[sepTypeSpin.getSelectedItemPosition()]) ? "手动指定 MDX 频谱模型" : (sepTypeSpin != null && sepTypeSpin.getSelectedItemPosition() >= 0 && "waveform".equals(sepTypeVals[sepTypeSpin.getSelectedItemPosition()]) ? "手动指定波形直出模型" : "自动按 ONNX 输入形状识别（4D 频谱=MDX，3D/2D 音频=波形模型）")).append("\n");
-            osb.append("音轨输出：MDX 模型导出「主输出」与「残差」两轨（文件名含 Inst 时主输出判为伴奏，否则判为人声）；波形模型支持多路输出与 4 分轨（默认顺序 [鼓组, 贝斯, 其他, 人声]，自动额外合成「伴奏（非人声合并）」，也可在同名 yaml/json 用 stems 列表指定顺序）。已采用磁盘映射低内存模式，长音频不易被系统 OOM 杀死。\n");
+            osb.append("音轨输出：MDX 模型导出「主输出」与「残差」两轨（文件名含 Inst 时主输出判为伴奏，否则判为人声）；波形模型支持多路输出与 4 分轨（默认顺序 [鼓组, 贝斯, 其他, 人声]，自动额外合成「伴奏（非人声合并）」，也可在同名 yaml/json 用 stems 列表指定顺序）。已采用超低内存运行（关闭 ORT 内存计划/内存池、流式读入音频、限制推理线程、分段累加），若仍被系统以 137 杀掉会自动切单线程再重试一次；也可在下方把分段时长调为 1 秒。\n");
             osb.append("旁车参数（可选）：若同时导入同名 .yaml / .json（放在模型同目录），自动读取 n_fft/dim_f/dim_t/hop_length/compensate/sample_rate 等参数。");
             sepModelInfoTv.setText(osb.toString());
             return;
@@ -2069,7 +2102,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.32"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.33"; }
     }
 
     private long currentVersionCode() {
