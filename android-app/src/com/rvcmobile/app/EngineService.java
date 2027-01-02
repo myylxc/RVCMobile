@@ -1333,29 +1333,136 @@ public class EngineService extends Service {
         return fs == null ? new File[0] : fs;
     }
 
-    /** Imports .pth / .index / .ckpt / .yaml directly, or from archives (.7z / .zip / .rar / .tar* etc.) via bundled 7-Zip. */
+    private static class ExtractOutcome {
+        File tmpRoot;
+        File outDir;
+        String via;
+        ExtractOutcome(File t, File o, String v) { tmpRoot = t; outDir = o; via = v; }
+    }
+
+    /** Copies archive Uri to private cache and extracts with proot-sandboxed 7zz first, falling back to direct exec. */
+    private ExtractOutcome extractArchiveToTemp(Uri uri, String safeArchiveName) throws Exception {
+        File tmpRoot = new File(getCacheDir(), "arc_imp_" + System.currentTimeMillis() + "_" + (System.nanoTime() % 100000));
+        if (!tmpRoot.mkdirs()) throw new IOException("无法创建临时解压目录");
+        boolean handedOver = false;
+        try {
+            File src = new File(tmpRoot, safeArchiveName);
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("无法读取所选压缩包");
+                copyToFile(in, src);
+            }
+            File sevenZip = sevenZipBinary();
+            String firstErr = null;
+
+            // Attempt 1: run 7zz inside proot so guest syscalls are ptrace-emulated (avoids ColorOS seccomp SIGSYS).
+            if (new File(rootfs, "usr/bin/env").isFile()) {
+                File out1 = new File(tmpRoot, "x1");
+                try {
+                    log("正在 proot 沙箱内解压「" + safeArchiveName + "」（内置 7-Zip）…");
+                    ArchiveExtractor.extractToDir(sevenZip, src, out1, prootRunnerFor(tmpRoot, sevenZip));
+                    handedOver = true;
+                    return new ExtractOutcome(tmpRoot, out1, "proot 沙箱");
+                } catch (Throwable e1) {
+                    firstErr = e1.getMessage();
+                    log("proot 沙箱内解压未成功（" + firstErr + "），自动尝试直接运行 7-Zip…");
+                    ArchiveExtractor.deleteTreeQuietly(out1);
+                }
+            }
+
+            // Attempt 2: direct native execution (works on devices without strict seccomp on child exec).
+            File out2 = new File(tmpRoot, "x2");
+            try {
+                log("正在使用内置 7-Zip 引擎解压「" + safeArchiveName + "」…");
+                ArchiveExtractor.extractToDir(sevenZip, src, out2, ArchiveExtractor.localRunner(sevenZip));
+                handedOver = true;
+                return new ExtractOutcome(tmpRoot, out2, "直接运行");
+            } catch (Throwable e2) {
+                ArchiveExtractor.deleteTreeQuietly(out2);
+                if (firstErr != null) {
+                    throw new IOException("压缩包解压失败（proot 沙箱与直接运行均试过）。\n· 沙箱方式：" + firstErr + "\n· 直接方式：" + e2.getMessage()
+                            + "\n若反复失败可先把包内文件解压为 .pth/.index 散文件再导入。");
+                }
+                throw e2;
+            }
+        } finally {
+            if (!handedOver) ArchiveExtractor.deleteTreeQuietly(tmpRoot);
+        }
+    }
+
+    /** Runner that executes lib7zz.so inside proot, binding the archive's private temp dir at /arc_imp. */
+    private ArchiveExtractor.Runner prootRunnerFor(final File tmpRoot, final File sevenZip) {
+        return new ArchiveExtractor.Runner() {
+            @Override public void run(List<String> sevenZipArgs, long timeoutSec) throws IOException {
+              try {
+                String hostRoot = tmpRoot.getCanonicalPath();
+                String guestRoot = "/arc_imp";
+                List<String> guest = new ArrayList<>();
+                guest.add(sevenZip.getAbsolutePath());
+                for (String arg : sevenZipArgs) guest.add(arg.replace(hostRoot, guestRoot));
+                List<String> full = new ArrayList<>(buildProotArgs(guest, "/tmp"));
+                int idx = full.indexOf("/usr/bin/env");
+                List<String> bindArgs = java.util.Arrays.asList("-b", hostRoot + ":" + guestRoot);
+                if (idx > 0) full.addAll(idx, bindArgs);
+                else full.addAll(bindArgs);
+                ArchiveExtractor.execAndWait(full, prootOuterEnv(), null, timeoutSec);
+              } catch (IOException ioe) { throw ioe; }
+                catch (Exception e) { throw new IOException("proot 启动解压失败：" + e.getMessage(), e); }
+            }
+        };
+    }
+
+    private boolean importZipModelsViaJava(Uri uri, StringBuilder sb) {
+        try (InputStream raw = getContentResolver().openInputStream(uri); ZipInputStream z = new ZipInputStream(raw)) {
+            if (raw == null) return false;
+            ZipEntry e; int count = 0;
+            while ((e = z.getNextEntry()) != null) {
+                if (e.isDirectory()) continue;
+                String entryPath = e.getName().replace('\\', '/');
+                if (entryPath.startsWith("__MACOSX/") || entryPath.contains("/__MACOSX/")) continue;
+                String base = new File(entryPath).getName();
+                if (base.startsWith(".")) continue;
+                String bl = base.toLowerCase(Locale.ROOT);
+                File destDir = null;
+                if (bl.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
+                else if (bl.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
+                else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
+                if (destDir != null) {
+                    destDir.mkdirs();
+                    File outF = new File(destDir, safeName(base));
+                    copyToFile(z, outF);
+                    count++;
+                }
+            }
+            if (count > 0) {
+                sb.append("已从 ZIP 导入 ").append(count).append(" 个模型/索引/权重文件");
+                return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            log("Java ZIP 解压未命中或失败（" + t.getMessage() + "），转用 7-Zip 多格式引擎尝试…");
+            return false;
+        }
+    }
+
+    /** Imports .pth / .index / .ckpt / .yaml directly, .zip via Java first, and .7z/.rar/.tar* via sandboxed 7-Zip. */
     public String importUri(Uri uri, String fallbackName) throws Exception {
         String name = fallbackName;
         if (name == null || name.isEmpty()) name = queryDisplayName(uri);
         name = safeName(name);
         String lower = name.toLowerCase(Locale.ROOT);
         StringBuilder sb = new StringBuilder();
+        if (lower.endsWith(".zip")) {
+            if (importZipModelsViaJava(uri, sb)) {
+                log(sb.toString());
+                notifyChanged();
+                return sb.toString();
+            }
+        }
         if (ArchiveExtractor.isArchiveName(lower)) {
-            File tmpRoot = null;
+            ExtractOutcome oc = extractArchiveToTemp(uri, name);
             try {
-                tmpRoot = new File(getCacheDir(), "model_arc_" + System.currentTimeMillis());
-                if (!tmpRoot.mkdirs()) throw new IOException("无法创建临时解压目录");
-                File src = new File(tmpRoot, name);
-                try (InputStream in = getContentResolver().openInputStream(uri)) {
-                    if (in == null) throw new IOException("无法读取所选压缩包");
-                    copyToFile(in, src);
-                }
-                File out = new File(tmpRoot, "x");
-                if (!out.mkdirs()) throw new IOException("无法创建解压目录");
-                log("正在使用内置 7-Zip 引擎解压「" + name + "」…");
-                ArchiveExtractor.extractToDir(sevenZipBinary(), src, out);
                 List<File> found = new ArrayList<>();
-                collectRegularFiles(out, found, 0);
+                collectRegularFiles(oc.outDir, found, 0);
                 int count = 0;
                 for (File f : found) {
                     String bn = f.getName();
@@ -1372,10 +1479,10 @@ public class EngineService extends Service {
                         count++;
                     }
                 }
-                if (count == 0) throw new IOException("压缩包解压成功，但里面没有找到 .pth / .index / .ckpt / .yaml 模型文件（请确认包内文件格式）");
-                sb.append("已从压缩包「").append(name).append("」导入 ").append(count).append(" 个模型/索引/权重文件（自动分类放入对应目录）");
+                if (count == 0) throw new IOException("压缩包解压成功（" + oc.via + "），但里面没有找到 .pth / .index / .ckpt / .yaml 模型文件（请确认包内文件格式）");
+                sb.append("已从压缩包「").append(name).append("」导入 ").append(count).append(" 个模型/索引/权重文件（").append(oc.via).append("解压，自动分类放入对应目录）");
             } finally {
-                if (tmpRoot != null) ArchiveExtractor.deleteTreeQuietly(tmpRoot);
+                if (oc.tmpRoot != null) ArchiveExtractor.deleteTreeQuietly(oc.tmpRoot);
             }
         } else {
             File destDir;
@@ -1681,30 +1788,42 @@ public class EngineService extends Service {
             String lower = disp.toLowerCase(Locale.ROOT);
             if (ArchiveExtractor.isArchiveName(lower)) {
                 int inArc = 0;
-                File tmpRoot = new File(getCacheDir(), "train_arc_" + System.currentTimeMillis() + "_" + (System.nanoTime() % 100000));
-                try {
-                    if (!tmpRoot.mkdirs()) throw new IOException("无法创建临时解压目录");
-                    File src = new File(tmpRoot, "src_" + disp);
-                    try (InputStream raw = getContentResolver().openInputStream(u)) {
-                        if (raw == null) throw new IOException("无法读取所选压缩包");
-                        copyToFile(raw, src);
-                    }
-                    File out = new File(tmpRoot, "x");
-                    out.mkdirs();
-                    ArchiveExtractor.extractToDir(sevenZipBinary(), src, out);
-                    List<File> found = new ArrayList<>();
-                    collectRegularFiles(out, found, 0);
-                    for (File ef : found) {
-                        String base = safeName(ef.getName());
-                        if (base.startsWith(".") || !isTrainAudioName(base)) continue;
-                        File dst = uniqueChild(dir, base);
-                        copyToFile(new FileInputStream(ef), dst);
-                        inArc++; added++;
-                    }
-                } finally {
-                    ArchiveExtractor.deleteTreeQuietly(tmpRoot);
+                ExtractOutcome oc = null;
+                if (lower.endsWith(".zip")) {
+                    try (InputStream raw = getContentResolver().openInputStream(u); ZipInputStream z = new ZipInputStream(raw)) {
+                        if (raw != null) {
+                            ZipEntry ze; int c0 = 0;
+                            while ((ze = z.getNextEntry()) != null) {
+                                if (ze.isDirectory()) continue;
+                                String ep2 = ze.getName().replace('\\', '/');
+                                if (ep2.startsWith("__MACOSX/") || ep2.contains("/__MACOSX/")) continue;
+                                String b0 = safeName(new File(ep2).getName());
+                                if (b0.startsWith(".") || !isTrainAudioName(b0)) continue;
+                                File dst0 = uniqueChild(dir, b0);
+                                try (OutputStream o0 = new FileOutputStream(dst0)) { copyStream(z, o0); }
+                                c0++; inArc++; added++;
+                            }
+                            if (c0 > 0) log("训练素材 ZIP「" + disp + "」内提取了 " + c0 + " 个音频文件");
+                        }
+                    } catch (Throwable ignored) {}
                 }
-                log("训练素材压缩包「" + disp + "」内提取了 " + inArc + " 个音频文件");
+                if (inArc == 0) {
+                    oc = extractArchiveToTemp(u, disp);
+                    try {
+                        List<File> found = new ArrayList<>();
+                        collectRegularFiles(oc.outDir, found, 0);
+                        for (File ef : found) {
+                            String base = safeName(ef.getName());
+                            if (base.startsWith(".") || !isTrainAudioName(base)) continue;
+                            File dst = uniqueChild(dir, base);
+                            copyToFile(new FileInputStream(ef), dst);
+                            inArc++; added++;
+                        }
+                    } finally {
+                        ArchiveExtractor.deleteTreeQuietly(oc.tmpRoot);
+                    }
+                    log("训练素材压缩包「" + disp + "」（" + oc.via + "）内提取了 " + inArc + " 个音频文件");
+                }
             } else if (isTrainAudioName(lower)) {
                 File dst = uniqueChild(dir, disp);
                 try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(dst)) {

@@ -1,3 +1,13 @@
+## v1.0.26（versionCode 27，2027-01-02）—— 修复 7z 解压报「退出码 159」：7zz 改到 proot 沙箱内执行 + zip 恢复原生优先
+
+- **根因**：真机导入 `单田芳.7z` 报 `7-Zip 解压失败（退出码 159）`。退出码 159 并非 7-Zip 自身错误码，而是 `128 + 31`（`SIGSYS` 信号）：纯静态 `7zzs` 直接作为应用子进程在 ColorOS 上运行时触发了系统 **seccomp 系统调用过滤**被内核终止。
+- **修复方案**：
+  - **非 zip 压缩包（7z / rar / tar* 等）优先放进 proot 沙箱内运行 `7zz`**：通过 `buildProotArgs` + `prootOuterEnv` 将临时解压目录绑定为 guest 内 `/arc_imp`，利用 proot 的 ptrace 系统调用接管与翻译绕过宿主 ColorOS seccomp 过滤（App 默认 `PROOT_NO_SECCOMP=1`）。
+  - **自动回退链**：若 proot 沙箱内解压失败，自动换全新干净目录再尝试「本机直接运行 7zz」（兼容未初始化 rootfs 或 proot 不适用场景）。两种方式的报错都会一起展示，不再只给一个孤立数字。
+  - **`.zip` 恢复优先走 Java 原生 `ZipInputStream`**：zip 在手机上原本一直正常，现优先用 Java 秒解（更快、无需外部进程）；遇到 ZIP64 等特殊编码导致 Java 解不开时才回退 7-Zip 引擎。训练素材 zip 同理。
+  - **防半残文件混入**：每一次解压尝试都使用独立的全新输出子目录，失败的尝试会立即清空对应目录，避免上次残留的半截文件与新结果混在一起重复导入。
+  - **可读错误码诊断**：`ArchiveExtractor` 新增退出码信号解码（如 `159` 明确标注 `128 + SIGSYS 系统调用被系统 seccomp 拦截`、`139` 对应 `SIGSEGV` 等）以及密码/加密包提示；并解完内层 `.tar` 后及时删除中间容器副本节省手机存储。
+
 ## v1.0.25（versionCode 26，2027-01-02）—— 模型与训练数据集导入支持 7z / RAR / tar 等多压缩格式
 
 - **不再只支持 `.zip`**：新增 `ArchiveExtractor`，内置 7-Zip 官方静态编译 ARM64 独立版 `7zzs`（打包为 `lib/arm64-v8a/lib7zz.so`，纯静态 ELF、无 glibc/libstdc++ 动态依赖，随 APK 自动释放到应用 `nativeLibraryDir` 并带可执行权限，直接运行，**不依赖离线环境是否已初始化**）。
