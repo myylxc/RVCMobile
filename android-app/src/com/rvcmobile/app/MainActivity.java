@@ -162,7 +162,7 @@ public class MainActivity extends Activity {
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout tabs = new LinearLayout(this);
-        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声", "训练"};
+        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声", "训练", "关于"};
         for (int i = 0; i < names.length; i++) {
             final int tab = i;
             Button b = Ui.button(this, names[i], i == 0 ? Ui.ACCENT : Color.parseColor("#25304A"));
@@ -217,7 +217,8 @@ public class MainActivity extends Activity {
         else if (tab == 3) buildWebUiPage(col);
         else if (tab == 4) buildTerminalPage(col);
         else if (tab == 5) buildRealtimePage(col);
-        else buildTrainingPage(col);
+        else if (tab == 6) buildTrainingPage(col);
+        else buildAboutPage(col);
         refreshHeader(); refreshEnvStatus();
         if (currentTab == 5) { refreshRtStatusViews(); main.postDelayed(rtTicker, 1000); }
         if (currentTab == 6) { refreshTrainLiveLabel(); main.postDelayed(trainTicker, 1500); }
@@ -1626,6 +1627,349 @@ public class MainActivity extends Activity {
                 refreshHistoryList(false);
             }
         }, 350);
+    }
+
+    // ---- About & GitHub update (v1.0.20) ----
+    private TextView upStatusText, upNotesText;
+    private android.widget.EditText gpProxyEdit;
+    private String upStatusStr = "尚未检查更新（通过 GitHub Releases 在线检查与下载）";
+    private String upNotesStr = "";
+    private volatile boolean upBusy = false;
+    private volatile int upToken = 0;
+    private UpdateManager.ReleaseInfo lastRel = null;
+    private UpdateManager.AssetInfo lastAsset = null;
+
+    private String currentVersionName() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.20"; }
+    }
+
+    private long currentVersionCode() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Throwable t) { return 21; }
+    }
+
+    private String getInstalledCertSha256() {
+        try {
+            android.content.pm.Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= 28) {
+                android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+                if (pi.signingInfo != null) sigs = pi.signingInfo.getApkContentsSigners();
+            } else {
+                android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES);
+                sigs = pi.signatures;
+            }
+            if (sigs != null && sigs.length > 0) return UpdateManager.sha256OfBytes(sigs[0].toByteArray());
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private void copyTextToClip(String label, String text) {
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(label, text));
+            toast("已复制：" + text);
+        } catch (Throwable t) {
+            toast("复制失败：" + t.getMessage());
+        }
+    }
+
+    private void buildAboutPage(LinearLayout col) {
+        LinearLayout c1 = Ui.card(this);
+        c1.addView(Ui.title(this, "关于 RVC AI翻唱（RVCMobile）"));
+
+        TextView nameTv = Ui.text(this, "RVC AI翻唱 · 安卓离线本地推理整合版", 17, Ui.TEXT);
+        nameTv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        c1.addView(nameTv);
+
+        TextView authorTv = Ui.text(this, "作者：梦月（YumeLuna）", 16, Ui.TEXT);
+        authorTv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        authorTv.setContentDescription("作者：梦月，英文名 YumeLuna");
+        c1.addView(authorTv);
+        c1.addView(Ui.text(this, "英文名由来：YumeLuna = Yume（日语「梦」的音译） + Luna（拉丁语/英语常用「月亮」词根），合起来正好是「梦月」。", 12, Ui.MUTED));
+
+        TextView mailTv = Ui.text(this, "联系方式：shuyue@qq.com", 14, Ui.TEXT);
+        mailTv.setTextIsSelectable(true);
+        mailTv.setContentDescription("联系方式邮箱 shuyue@qq.com");
+        c1.addView(mailTv);
+        fullBtn(c1, "复制联系邮箱（shuyue@qq.com）", Color.parseColor("#25304A"), () -> copyTextToClip("联系邮箱", "shuyue@qq.com"));
+
+        TextView repoTv = Ui.text(this, "开源仓库：https://github.com/myylxc/RVCMobile", 14, Ui.TEXT);
+        repoTv.setTextIsSelectable(true);
+        repoTv.setContentDescription("开源仓库地址 https://github.com/myylxc/RVCMobile");
+        c1.addView(repoTv);
+        fullBtn(c1, "复制开源仓库地址", Color.parseColor("#25304A"), () -> copyTextToClip("开源仓库地址", UpdateManager.REPO_URL));
+        fullBtn(c1, "用浏览器打开开源仓库", Ui.ACCENT, () -> {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(UpdateManager.REPO_URL))); }
+            catch (Throwable t) { toast("无法打开浏览器：" + t.getMessage()); }
+        });
+        c1.addView(Ui.text(this, "本项目基于官方 RVC（Retrieval-based Voice Conversion）及开源生态在安卓端本地离线移植整合，相关组件版权归原开源作者所有。当前安装版本：v" + currentVersionName() + "（versionCode " + currentVersionCode() + "）。", 12, Ui.MUTED));
+        col.addView(c1);
+
+        LinearLayout c2 = Ui.card(this);
+        c2.addView(Ui.title(this, "检查更新与在线下载（通过 GitHub）"));
+        String certSha = getInstalledCertSha256();
+        String certDesc = certSha.equals(UpdateManager.CERT_LEGACY) ? "旧证书覆盖包签名（更新时自动下载 legacy-sign 覆盖包）"
+                : (certSha.equals(UpdateManager.CERT_YLXC) ? "ylxc 正式签名（更新时自动下载正式签名覆盖包）" : "其他/自签签名（请手动确认选择的 APK 包与当前签名一致）");
+        upStatusText = Ui.text(this, upStatusStr, 13, Ui.TEXT);
+        upStatusText.setContentDescription("更新检查与下载状态");
+        c2.addView(upStatusText);
+        c2.addView(Ui.text(this, "当前版本：v" + currentVersionName() + "（" + currentVersionCode() + "）\n当前安装包签名：" + certDesc, 12, Ui.MUTED));
+
+        final String[] gpVals = {"", "https://gh-proxy.com/", "https://gh.monlor.com/", "https://gh-proxy.org/", "https://edgeone.gh-proxy.org/"};
+        String[] gpLabels = {
+            "直连 GitHub（不使用代理）",
+            "gh-proxy.com（推荐默认：实测支持下载+API 加速，1.7MB 约 3.8 秒）",
+            "gh.monlor.com（实测下载最快：1.7MB 约 1.9 秒，仅文件下载加速）",
+            "gh-proxy.org（Cloudflare CDN 公益加速，实测下载可用，支持 API）",
+            "edgeone.gh-proxy.org（EdgeOne 节点加速，实测下载可用）"
+        };
+        String savedGp = prefs().getString("ghProxyPrefix", "https://gh-proxy.com/");
+        Spinner gpSpin = new Spinner(this);
+        final String[] gpFullLabels = new String[gpLabels.length + 1];
+        System.arraycopy(gpLabels, 0, gpFullLabels, 0, gpLabels.length);
+        gpFullLabels[gpLabels.length] = "自定义代理地址（直接在下方输入框填写/修改）";
+        ArrayAdapter<String> gpAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, gpFullLabels);
+        gpAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        gpSpin.setAdapter(gpAd);
+        int gpIdx = 5;
+        for (int i = 0; i < gpVals.length; i++) if (gpVals[i].equals(savedGp)) gpIdx = i;
+        gpSpin.setSelection(gpIdx);
+        gpSpin.setContentDescription("选择 GitHub 下载代理预设");
+        gpProxyEdit = Ui.edit(this, "GitHub 代理前缀（如 https://gh-proxy.com/，留空=直连）");
+        gpProxyEdit.setSingleLine(true);
+        gpProxyEdit.setText(savedGp);
+        gpProxyEdit.setContentDescription("自定义 GitHub 代理前缀输入框，留空表示直连 GitHub");
+        gpSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
+                if (pos < gpVals.length) {
+                    gpProxyEdit.setText(gpVals[pos]);
+                    prefs().edit().putString("ghProxyPrefix", gpVals[pos]).apply();
+                }
+            }
+            public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        gpProxyEdit.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
+            public void onTextChanged(CharSequence s, int st, int b, int c) { prefs().edit().putString("ghProxyPrefix", s.toString()).apply(); }
+            public void afterTextChanged(android.text.Editable s) {}
+        });
+        c2.addView(Ui.text(this, "GitHub 代理设置（作用于更新包下载；官方 SHA256SUMS 优先直连校验防篡改）", 13, Ui.TEXT));
+        c2.addView(gpSpin);
+        c2.addView(gpProxyEdit);
+        final CheckBox cbProxyFb = Ui.check(this, "代理下载/连接失败时自动回退直连重试（防公益代理失效或超时）", prefs().getBoolean("upProxyFallback", true));
+        cbProxyFb.setOnCheckedChangeListener((b, v) -> prefs().edit().putBoolean("upProxyFallback", v).apply());
+        c2.addView(cbProxyFb);
+
+        fullBtn(c2, "检查更新（访问 GitHub 最新 Release）", Ui.ACCENT, this::checkAppUpdate);
+        fullBtn(c2, "立即下载更新包", Ui.GREEN, () -> {
+            if (lastRel != null && lastAsset != null) startDownloadUpdate(lastRel, lastAsset);
+            else { toast("正在先为你检查更新…"); checkAppUpdate(); }
+        });
+        fullBtn(c2, "安装已下载的更新包", Ui.GREEN, () -> {
+            String p = prefs().getString("lastUpdateApkPath", "");
+            File f = p.isEmpty() ? null : new File(p);
+            if (f != null && f.isFile()) installApkFile(f);
+            else toast("还没有已下载完成的更新包，请先下载更新包");
+        });
+        fullBtn(c2, "手动选择其他 APK 包 / 更换签名包", Color.parseColor("#25304A"), () -> {
+            if (lastRel == null) toast("请先点击「检查更新」获取 GitHub Release 列表");
+            else showReleaseAssetPicker();
+        });
+        fullBtn(c2, "复制更新包下载直链（可用浏览器/下载器下载）", Color.parseColor("#25304A"), () -> {
+            if (lastAsset != null && lastAsset.url != null && !lastAsset.url.isEmpty()) copyTextToClip("更新包下载直链", lastAsset.url);
+            else toast("请先检查更新或选择一个 APK 包，获取下载链接后再复制");
+        });
+        fullBtn(c2, "取消当前检查或下载", Color.parseColor("#A63B4F"), () -> {
+            upBusy = false;
+            upToken++;
+            setUpStatus("已请求取消当前检查/下载任务");
+        });
+
+        c2.addView(Ui.text(this, "更新说明与日志（来自 GitHub Release）", 13, Ui.TEXT));
+        upNotesText = Ui.text(this, upNotesStr.isEmpty() ? "点上方「检查更新」后会在这里显示最新版本更新内容。" : upNotesStr, 12, Ui.MUTED);
+        upNotesText.setTextIsSelectable(true);
+        upNotesText.setContentDescription("GitHub 最新版本更新日志");
+        c2.addView(upNotesText);
+        c2.addView(Ui.text(this, "代理说明：上方输入框里的前缀就是最终生效代理（填 http/https 前缀均可，自动补 /），留空即直连；也可在下拉里一键选实测可用的优质公益代理。「复制更新包下载直链」复制的是 GitHub 官方原始直链。公益代理由第三方维护、随时可能失效或变慢，失效时可换一个或选直连。", 12, Ui.MUTED));
+        c2.addView(Ui.text(this, "更新安全说明：下载在后台线程进行（带进度与取消），完成后自动下载 Release 里的 SHA256SUMS.txt 并核对 APK 的 SHA-256 哈希，哈希不一致自动删除绝不安装。系统拉起安装器时若尚未允许「安装未知应用」，按提示授权后回到本页点「安装已下载的更新包」即可。覆盖安装请勿卸载旧版（卸载会清空离线环境）。", 12, Ui.MUTED));
+        col.addView(c2);
+    }
+
+    private void setUpStatus(String s) {
+        if (s != null && (s.contains("失败") || s.contains("已是最新") || s.contains("发现新版本") || s.contains("已就绪") || s.contains("已取消"))) upBusy = false;
+        upStatusStr = s;
+        runOnUiThread(() -> { if (upStatusText != null) upStatusText.setText(upStatusStr); });
+    }
+
+    private void setUpNotes(String s) {
+        upNotesStr = s == null ? "" : s;
+        runOnUiThread(() -> { if (upNotesText != null) upNotesText.setText(upNotesStr.isEmpty() ? "（Release 未填写更新说明）" : upNotesStr); });
+    }
+
+    private void checkAppUpdate() {
+        if (upBusy) { toast("正在检查或下载中，如需重来请先点「取消」"); return; }
+        upBusy = true;
+        final int myT = ++upToken;
+        final String proxyUsed = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
+        setUpStatus("正在连接 GitHub 检查最新 Release…\n当前代理设置：" + (proxyUsed.isEmpty() ? "直连" : proxyUsed));
+        new Thread(() -> {
+            try {
+                UpdateManager.ReleaseInfo rel = UpdateManager.fetchLatestRelease(proxyUsed);
+                if (myT != upToken) return;
+                lastRel = rel;
+                lastAsset = UpdateManager.selectMatchingAsset(rel, getInstalledCertSha256(), new StringBuilder());
+                setUpNotes(rel.notes);
+                String cur = currentVersionName();
+                String tagShort = UpdateManager.tagShort(rel.tag);
+                boolean newer = UpdateManager.isVersionNewer(rel.tag, cur);
+                setUpStatus((newer ? "发现新版本：" + tagShort + "（当前 v" + cur + "）" : "当前已是最新版本（GitHub 最新 " + tagShort + "，本机 v" + cur + "）")
+                        + (lastAsset != null ? "\n默认匹配安装包：" + lastAsset.name : ""));
+                runOnUiThread(() -> {
+                    if (myT != upToken || lastAsset == null) return;
+                    final UpdateManager.AssetInfo chosen = lastAsset;
+                    long szMb = chosen.size / 1048576;
+                    String sizeStr = chosen.size > 0 ? String.format(java.util.Locale.US, "%.2f MB（约 %.0f MB）", szMb / 1.0, (double) szMb) : "大小未知";
+                    String msg = "GitHub 最新版本：" + tagShort + "\n当前版本：v" + cur + "\n推荐包：" + chosen.name + "（" + sizeStr + "）\n\n更新内容摘要：\n"
+                            + (rel.notes == null || rel.notes.isEmpty() ? "（见 Release 页面）" : (rel.notes.length() > 1600 ? rel.notes.substring(0, 1600) + "…" : rel.notes));
+                    AlertDialog.Builder b = new AlertDialog.Builder(this)
+                            .setTitle(newer ? "发现新版本 " + tagShort : "当前已是最新版本")
+                            .setMessage(msg)
+                            .setPositiveButton(newer ? "立即下载更新包" : "仍下载此最新包", (d, w) -> startDownloadUpdate(rel, chosen))
+                            .setNegativeButton("稍后", null);
+                    if (!newer) b.setNeutralButton("取消", null);
+                    b.show();
+                });
+            } catch (Exception e) {
+                if (myT != upToken) return;
+                setUpStatus("检查更新失败：" + e.getClass().getSimpleName() + ": " + e.getMessage() + "\n提示：检查网络是否能访问 GitHub，或稍后重试。");
+            }
+        }, "rvc-check-update").start();
+    }
+
+    private void showReleaseAssetPicker() {
+        if (lastRel == null) return;
+        final java.util.List<UpdateManager.AssetInfo> apks = new java.util.ArrayList<>();
+        final String[] labels = new String[lastRel.assets.size()];
+        for (UpdateManager.AssetInfo a : lastRel.assets) {
+            if (a.name.endsWith(".apk")) apks.add(a);
+        }
+        if (apks.isEmpty()) { toast("该 Release 中没有 APK 附件"); return; }
+        for (int i = 0; i < apks.size(); i++) {
+            labels[i] = apks.get(i).name + (apks.get(i).size > 0 ? "（" + String.format(java.util.Locale.US, "%.2f", apks.get(i).size / 1048576.0) + " MB）" : "");
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("选择要下载的 APK（注意签名需与当前一致）");
+        b.setItems(labels, (d, which) -> {
+            lastAsset = apks.get(which);
+            setUpStatus("已选择安装包：" + lastAsset.name);
+            startDownloadUpdate(lastRel, lastAsset);
+        });
+        b.setNegativeButton("取消", null);
+        b.show();
+    }
+
+    private void startDownloadUpdate(UpdateManager.ReleaseInfo rel, UpdateManager.AssetInfo asset) {
+        if (asset == null || asset.url == null) return;
+        final String proxy = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
+        final boolean fbDirect = prefs().getBoolean("upProxyFallback", true);
+        final int myT = ++upToken;
+        lastAsset = asset;
+        final String dlUrl = UpdateManager.applyProxy(asset.url, proxy);
+        setUpStatus("开始下载：" + asset.name + "\n线路：" + (proxy.isEmpty() ? "直连 GitHub" : ("代理 " + proxy)) + "\n地址：" + dlUrl);
+        new Thread(() -> {
+            File dir = getExternalFilesDir("updates");
+            if (dir == null) dir = new File(getFilesDir(), "updates");
+            if (!dir.exists()) dir.mkdirs();
+            File[] olds = dir.listFiles();
+            if (olds != null) for (File f : olds) { if (f.getName().endsWith(".apk") || f.getName().endsWith(".part")) try { f.delete(); } catch (Throwable ignored) {} }
+
+            final File out = new File(dir, asset.name);
+            final File part = new File(dir, asset.name + ".part");
+            try {
+                UpdateManager.Progress pg = (done, total) -> {
+                    if (myT != upToken) return;
+                    String s;
+                    if (total > 0) {
+                        int pct = (int) Math.min(100, done * 100L / total);
+                        s = String.format(java.util.Locale.US, "正在下载 %s：%d%%（%.2f / %.2f MB）", asset.name, pct, done / 1048576.0, total / 1048576.0);
+                    } else {
+                        s = String.format(java.util.Locale.US, "正在下载 %s：已下载 %.2f MB…", asset.name, done / 1048576.0);
+                    }
+                    setUpStatus(s);
+                };
+                try {
+                    UpdateManager.downloadToFile(dlUrl, part, asset.size, pg, () -> myT != upToken);
+                } catch (Exception firstErr) {
+                    if (proxy.isEmpty() || !fbDirect || myT != upToken) throw firstErr;
+                    setUpStatus("代理下载失败（" + firstErr.getMessage() + "），已按开关自动回退 GitHub 直连重试…");
+                    UpdateManager.downloadToFile(asset.url, part, asset.size, pg, () -> myT != upToken);
+                }
+                if (myT != upToken) { part.delete(); return; }
+
+                setUpStatus("下载完成，正在下载 SHA256SUMS.txt 并校验文件完整性…");
+                String sums = null;
+                for (UpdateManager.AssetInfo a : rel.assets) {
+                    if ("SHA256SUMS.txt".equals(a.name)) {
+                        try { sums = UpdateManager.fetchTextSmall(a.url, () -> myT != upToken); } catch (Exception ignored) {}
+                        if (sums == null && !proxy.isEmpty()) {
+                            try { sums = UpdateManager.fetchTextSmall(UpdateManager.applyProxy(a.url, proxy), () -> myT != upToken); } catch (Exception ignored) {}
+                        }
+                        break;
+                    }
+                }
+                if (sums == null && !rel.fromApi) {
+                    sums = UpdateManager.fetchTextSmall(UpdateManager.REPO_URL + "/releases/download/" + rel.tag + "/SHA256SUMS.txt", () -> myT != upToken);
+                }
+                String expected = UpdateManager.findSha256InSums(sums, asset.name);
+                String actual = UpdateManager.sha256OfFile(part);
+                if (expected != null && !expected.equalsIgnoreCase(actual)) {
+                    part.delete();
+                    throw new java.io.IOException("SHA-256 校验不一致（期望 " + expected + "，实际 " + actual + "），已删除损坏文件");
+                }
+                if (part.exists() && out.exists()) out.delete();
+                if (!part.renameTo(out)) {
+                    throw new java.io.IOException("临时文件重命名失败");
+                }
+                final String hashNote = expected != null ? "SHA-256 校验通过" : "（未获取到 SHA256SUMS 对应项，实际 SHA-256=" + actual + "）";
+                prefs().edit().putString("lastUpdateApkPath", out.getAbsolutePath()).apply();
+                if (myT != upToken) return;
+                setUpStatus("更新包已就绪，" + hashNote + "\n文件：" + out.getAbsolutePath() + "\n正在拉起系统安装器…");
+                runOnUiThread(() -> {
+                    if (myT != upToken) return;
+                    toast("下载与校验完成，即将打开安装界面（切勿卸载旧版）");
+                    installApkFile(out);
+                });
+            } catch (Exception e) {
+                try { part.delete(); } catch (Throwable ignored) {}
+                if (myT != upToken) return;
+                setUpStatus("下载/校验失败：" + e.getMessage() + "\n建议：点下方「复制更新包下载直链」，改用浏览器或下载工具下载后手动安装。");
+            }
+        }, "rvc-download-update").start();
+    }
+
+    private void installApkFile(File f) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                toast("请先允许本应用「安装未知应用」，授权后回来点「安装已下载的更新包」");
+                try {
+                    Intent st = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+                    startActivity(st);
+                } catch (Throwable t2) {
+                    Intent st2 = new Intent(Settings.ACTION_SECURITY_SETTINGS);
+                    startActivity(st2);
+                }
+                return;
+            }
+            Uri uri = ApkInstallProvider.uriFor(f);
+            Intent it = new Intent(Intent.ACTION_VIEW);
+            it.setDataAndType(uri, "application/vnd.android.package-archive");
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            it.setClipData(android.content.ClipData.newRawUri("RVCMobile update apk", uri));
+            startActivity(it);
+        } catch (Throwable t) {
+            toast("拉起安装器失败：" + t.getMessage() + "（文件在 " + f.getAbsolutePath() + "）");
+        }
     }
 
     private android.content.SharedPreferences prefs() { return getSharedPreferences("rvc_prefs", MODE_PRIVATE); }
