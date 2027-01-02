@@ -65,7 +65,7 @@ public class MainActivity extends Activity {
     private final Runnable sepTicker = new Runnable() {
         @Override public void run() {
             if (isFinishing()) return;
-            if (currentTab == 8 && engine != null) {
+            if (currentTab == 7 && engine != null) {
                 updateSepStatusAndResults(false);
                 main.postDelayed(this, 1000);
             }
@@ -157,7 +157,7 @@ public class MainActivity extends Activity {
         main.postDelayed(dlTicker, 500);
         if (getIntent().getBooleanExtra("showDownloadProgress", false)) {
             getIntent().removeExtra("showDownloadProgress");
-            showTab(7);
+            showTab(8);
             main.postDelayed(() -> showDownloadProgressDialog(), 300);
         }
     }
@@ -167,7 +167,7 @@ public class MainActivity extends Activity {
         setIntent(intent);
         if (intent != null && intent.getBooleanExtra("showDownloadProgress", false)) {
             intent.removeExtra("showDownloadProgress");
-            showTab(7);
+            showTab(8);
             main.postDelayed(() -> showDownloadProgressDialog(), 150);
         }
     }
@@ -200,7 +200,7 @@ public class MainActivity extends Activity {
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout tabs = new LinearLayout(this);
-        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声", "训练", "关于", "分离"};
+        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声", "训练", "分离", "关于"};
         for (int i = 0; i < names.length; i++) {
             final int tab = i;
             Button b = Ui.button(this, names[i], i == 0 ? Ui.ACCENT : Color.parseColor("#25304A"));
@@ -257,7 +257,7 @@ public class MainActivity extends Activity {
         else if (tab == 4) buildTerminalPage(col);
         else if (tab == 5) buildRealtimePage(col);
         else if (tab == 6) buildTrainingPage(col);
-        else if (tab == 8) { buildSepPage(col); main.postDelayed(sepTicker, 1000); }
+        else if (tab == 7) { buildSepPage(col); main.postDelayed(sepTicker, 1000); }
         else buildAboutPage(col);
         refreshHeader(); refreshEnvStatus();
         if (currentTab == 5) { refreshRtStatusViews(); main.postDelayed(rtTicker, 1000); }
@@ -338,7 +338,7 @@ public class MainActivity extends Activity {
             startActivityForResult(it, 108);
         });
         addBtn(upd, "在线下载离线分卷（每个分卷可单独下载）", Ui.GREEN, () -> {
-            showTab(7);
+            showTab(8);
             main.postDelayed(() -> showBundlePickerDialog(), 200);
         });
         String tarStat = engine != null ? engine.localTarXzStatus() : "";
@@ -1853,7 +1853,7 @@ public class MainActivity extends Activity {
                         engine.importUri(u, engine.queryDisplayName(u));
                     } catch (Throwable t) { engine.log("导入失败：" + t.getMessage()); }
                 }
-                main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); else if (currentTab == 8) { refreshSepModels(null); toast("分离模型列表已刷新"); } });
+                main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); else if (currentTab == 7) { refreshSepModels(null); toast("分离模型列表已刷新"); } });
             }).start();
         } else if (requestCode == REQ_TRAIN_AUDIO || requestCode == REQ_TRAIN_ZIP) {
             final List<Uri> uris = new ArrayList<>();
@@ -1973,7 +1973,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.28"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.29"; }
     }
 
     private long currentVersionCode() {
@@ -2310,7 +2310,7 @@ public class MainActivity extends Activity {
         if (dlStatusTv != null) {
             dlStatusTv.setText(t == null ? "当前没有下载任务。下载更新包、脚本补丁或离线分卷时会在这里实时显示进度。" : DownloadService.statusSummary(t));
         }
-        if (bundleOnlineTv != null && currentTab == 7) bundleOnlineTv.setText(bundleOnlineSummaryText());
+        if (bundleOnlineTv != null && currentTab == 8) bundleOnlineTv.setText(bundleOnlineSummaryText());
         if (t != null && DownloadService.ST_SUCCESS.equals(t.status) && !t.uiHandled) {
             t.uiHandled = true;
             handleDownloadSuccess(t);

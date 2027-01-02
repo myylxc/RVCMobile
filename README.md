@@ -13,7 +13,7 @@
 
 ---
 
-## 一、功能特性（当前最新 v1.0.28）
+## 一、功能特性（当前最新 v1.0.29）
 
 1. **原生一键 AI 翻唱流水线**：PyMSS 分离人声/伴奏 → 官方 `infer.cli` 低内存分段音色转换 → 人声/伴奏对齐混音与防削波 → 输出 wav / mp3 / flac / m4a。
 2. **原版低内存分段推理（保留官方 `--low-vram`）**：分段时长可选 10s / 15s（默认）/ 20s / 30s，段间自动重叠衔接，适合手机运行内存。
@@ -46,14 +46,14 @@
 
 ## 二、下载与安装（GitHub Releases）
 
-打开本仓库 **Releases** 页下载最新版本（`v1.0.28`）附件。
+打开本仓库 **Releases** 页下载最新版本（`v1.0.29`）附件。
 
 ### 为什么 Release 里放的是 6 个 `.tar.xz` 分卷而不是单个“全量 APK”？
 
 GitHub Release **单个附件大小上限为 2 GiB**，而内置全部 Ubuntu rootfs + Conda + PyTorch + 官方预训练底模 + HuBERT + AstraF0 + PyMSS 分离模型的完整 APK 约 **2.98 GB**，超过平台单文件上限无法直传。
 
 因此 Release 提供的是**完全等价的离线内容**（App 内解包后会逐文件解包到同一目录并做 **SHA-256 强校验**）：
-- 最新版精简 APK（约 1.5MB）：`RVCMobile-v1.0.28-thin-update-arm64.apk`
+- 最新版精简 APK（约 1.5MB）：`RVCMobile-v1.0.29-thin-update-arm64.apk`
 - 6 个离线资源分卷（每个 0.8MB～1.13GB，均符合 2 GiB 限制）：
   - `01-system-rootfs.tar.xz`（Ubuntu 24.04 ARM64 + Conda Python 3.12 + PyTorch 2.4.1 + ffmpeg）
   - `02-rvc-app.tar.xz`（官方 RVC 源码）
@@ -158,7 +158,7 @@ python3 build-scripts/build_apk.py \
 
 > 私钥文件（`.pk8` / `.jks` / `.keystore`）请放在仓库目录之外妥善保管，切勿提交到公开仓库。
 
-默认输出在 `../dist/RVC_AI翻唱-v1.0.14-thin-update-arm64.apk`（上传到 Release 的正式附件统一使用纯英文文件名 `RVCMobile-v1.0.28-thin-update-arm64.apk`，内容完全相同）。
+默认输出在 `../dist/RVC_AI翻唱-v1.0.14-thin-update-arm64.apk`（上传到 Release 的正式附件统一使用纯英文文件名 `RVCMobile-v1.0.29-thin-update-arm64.apk`，内容完全相同）。
 
 ### 2. 构建离线资源分卷与全量包（完整复现）
 
