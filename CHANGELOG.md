@@ -1,3 +1,14 @@
+## v1.0.25（versionCode 26，2027-01-02）—— 模型与训练数据集导入支持 7z / RAR / tar 等多压缩格式
+
+- **不再只支持 `.zip`**：新增 `ArchiveExtractor`，内置 7-Zip 官方静态编译 ARM64 独立版 `7zzs`（打包为 `lib/arm64-v8a/lib7zz.so`，纯静态 ELF、无 glibc/libstdc++ 动态依赖，随 APK 自动释放到应用 `nativeLibraryDir` 并带可执行权限，直接运行，**不依赖离线环境是否已初始化**）。
+- **模型导入支持格式**：
+  - 散文件不变：`.pth`（音色 → `assets/weights/`）、`.index`（索引 → `assets/indices/`）、`.ckpt` / `.yaml`（PyMSS 分离权重 → `assets/pymss_weights/`）。
+  - 压缩包新增：`.7z`、`.rar`（支持 RAR / RAR5）、`.tar`、`.tar.gz` / `.tgz`、`.tar.xz` / `.txz`、`.tar.bz2` / `.tbz2` 以及 `.zip` 等（7-Zip 统一处理，兼容 UTF-8/中文文件名、ZIP64 与多种压缩编码）。解压后递归搜索包内所有子文件夹，按后缀自动分类放入对应官方目录，自动跳过 `__MACOSX` / `._*` 系统垃圾文件与点开头的隐藏文件。
+  - 若压缩包内没有任何可识别的模型文件，明确弹提示告知「解压成功但未找到 .pth / .index / .ckpt / .yaml」，而不是假装导入 0 个文件。带密码加密的压缩包请先手动解压再导入散文件（遇到加密/密码报错也会给出明确提示）。
+  - 安全与存储：临时压缩包与解压目录放在应用私有缓存下，使用完（或异常时）在 `finally` 中彻底清理；只按安全文件名（剥离所有路径分隔符）复制白名单后缀文件到目标目录，`../` 路径穿越条目无法越界写入模型目录。
+- **训练数据集压缩包同步支持多格式**：训练页「导入训练数据集」原只支持 zip，现在也支持 7z / rar / tar / tar.gz / tar.xz / tar.bz2 等压缩包，自动提取包内 `wav/mp3/flac/ogg/m4a/aac/opus` 音频（重名自动加序号保留，不覆盖已有素材）。
+- 体积变化：APK 因内置静态 `7zzs`（约 3 MB，不压缩存储）由约 1.7 MB 增至约 4.7 MB，仍属轻量精简包；离线环境 6 个 `.tar.xz` 分卷继续固定放在独立仓库 `offline-env` Release，本版**不重复挂载分卷**。7-Zip 许可证随源码保存于 `third_party/LICENSE-7zip-26.07.txt`。
+
 ## v1.0.24（versionCode 25，2027-01-02）—— 离线分卷迁移到固定专用 Release `offline-env`，以后发版免重挂
 
 - 6 个离线环境 `.tar.xz` 分卷统一迁移至仓库 Releases 列表中单独建立的固定分卷包 **`offline-env`（离线环境分卷包）**，下载地址固定为 `https://github.com/myylxc/RVCMobile/releases/download/offline-env/<文件名>`，长期不再变动；以后发布任何新版本软件都**不需要再把约 3 GB 的环境分卷重复挂载到新版本 Release 下**。

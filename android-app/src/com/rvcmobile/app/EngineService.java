@@ -1333,39 +1333,56 @@ public class EngineService extends Service {
         return fs == null ? new File[0] : fs;
     }
 
-    /** Imports .pth / .index / .ckpt / .yaml or .zip containing them into official RVC folders. */
+    /** Imports .pth / .index / .ckpt / .yaml directly, or from archives (.7z / .zip / .rar / .tar* etc.) via bundled 7-Zip. */
     public String importUri(Uri uri, String fallbackName) throws Exception {
         String name = fallbackName;
         if (name == null || name.isEmpty()) name = queryDisplayName(uri);
         name = safeName(name);
         String lower = name.toLowerCase(Locale.ROOT);
         StringBuilder sb = new StringBuilder();
-        if (lower.endsWith(".zip")) {
-            try (InputStream raw = getContentResolver().openInputStream(uri); ZipInputStream z = new ZipInputStream(raw)) {
-                ZipEntry e; int count = 0;
-                while ((e = z.getNextEntry()) != null) {
-                    if (e.isDirectory()) continue;
-                    String base = new File(e.getName()).getName();
-                    String bl = base.toLowerCase(Locale.ROOT);
+        if (ArchiveExtractor.isArchiveName(lower)) {
+            File tmpRoot = null;
+            try {
+                tmpRoot = new File(getCacheDir(), "model_arc_" + System.currentTimeMillis());
+                if (!tmpRoot.mkdirs()) throw new IOException("无法创建临时解压目录");
+                File src = new File(tmpRoot, name);
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new IOException("无法读取所选压缩包");
+                    copyToFile(in, src);
+                }
+                File out = new File(tmpRoot, "x");
+                if (!out.mkdirs()) throw new IOException("无法创建解压目录");
+                log("正在使用内置 7-Zip 引擎解压「" + name + "」…");
+                ArchiveExtractor.extractToDir(sevenZipBinary(), src, out);
+                List<File> found = new ArrayList<>();
+                collectRegularFiles(out, found, 0);
+                int count = 0;
+                for (File f : found) {
+                    String bn = f.getName();
+                    if (bn.startsWith(".")) continue;
+                    String bl = bn.toLowerCase(Locale.ROOT);
                     File destDir = null;
                     if (bl.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
                     else if (bl.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
                     else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
                     if (destDir != null) {
                         destDir.mkdirs();
-                        File outF = new File(destDir, safeName(base));
-                        copyToFile(z, outF);
+                        File outF = new File(destDir, safeName(bn));
+                        copyToFile(new FileInputStream(f), outF);
                         count++;
                     }
                 }
-                sb.append("从压缩包导入 ").append(count).append(" 个模型/索引/权重文件");
+                if (count == 0) throw new IOException("压缩包解压成功，但里面没有找到 .pth / .index / .ckpt / .yaml 模型文件（请确认包内文件格式）");
+                sb.append("已从压缩包「").append(name).append("」导入 ").append(count).append(" 个模型/索引/权重文件（自动分类放入对应目录）");
+            } finally {
+                if (tmpRoot != null) ArchiveExtractor.deleteTreeQuietly(tmpRoot);
             }
         } else {
             File destDir;
             if (lower.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
             else if (lower.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
             else if (lower.endsWith(".ckpt") || lower.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
-            else throw new IOException("仅支持导入 .pth、.index、.ckpt、.yaml 或包含它们的 .zip");
+            else throw new IOException("仅支持导入 .pth、.index、.ckpt、.yaml 单文件，或包含它们的压缩包（.7z / .zip / .rar / .tar / .tar.gz / .tar.xz / .tar.bz2 等）");
             destDir.mkdirs();
             File outF = new File(destDir, name);
             try (InputStream in = getContentResolver().openInputStream(uri)) {
@@ -1377,6 +1394,28 @@ public class EngineService extends Service {
         log(sb.toString());
         notifyChanged();
         return sb.toString();
+    }
+
+    private File sevenZipBinary() throws IOException {
+        File f = nativeFile("lib7zz.so");
+        if (!f.isFile() || f.length() < 100000) {
+            throw new IOException("内置 7-Zip 解压引擎（lib7zz.so）不存在，请重新安装完整应用包");
+        }
+        if (!f.canExecute()) {
+            try { f.setExecutable(true); } catch (Throwable ignored) {}
+        }
+        return f;
+    }
+
+    private static void collectRegularFiles(File dir, List<File> out, int depth) {
+        if (dir == null || depth > 32) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if ("__MACOSX".equals(k.getName())) continue;
+            if (k.isDirectory()) collectRegularFiles(k, out, depth + 1);
+            else out.add(k);
+        }
     }
 
     public String queryDisplayName(Uri uri) {
@@ -1640,23 +1679,32 @@ public class EngineService extends Service {
             if (u == null) continue;
             String disp = safeName(queryDisplayName(u));
             String lower = disp.toLowerCase(Locale.ROOT);
-            if (lower.endsWith(".zip")) {
-                int inZip = 0;
-                try (InputStream raw = getContentResolver().openInputStream(u); ZipInputStream z = new ZipInputStream(raw)) {
-                    if (raw == null) throw new IOException("无法读取所选 ZIP 文件");
-                    ZipEntry e;
-                    while ((e = z.getNextEntry()) != null) {
-                        if (e.isDirectory()) continue;
-                        String entryName = e.getName();
-                        if (entryName.startsWith("__MACOSX/") || entryName.contains("/__MACOSX/")) continue;
-                        String base = safeName(new File(entryName.replace('\\', '/')).getName());
+            if (ArchiveExtractor.isArchiveName(lower)) {
+                int inArc = 0;
+                File tmpRoot = new File(getCacheDir(), "train_arc_" + System.currentTimeMillis() + "_" + (System.nanoTime() % 100000));
+                try {
+                    if (!tmpRoot.mkdirs()) throw new IOException("无法创建临时解压目录");
+                    File src = new File(tmpRoot, "src_" + disp);
+                    try (InputStream raw = getContentResolver().openInputStream(u)) {
+                        if (raw == null) throw new IOException("无法读取所选压缩包");
+                        copyToFile(raw, src);
+                    }
+                    File out = new File(tmpRoot, "x");
+                    out.mkdirs();
+                    ArchiveExtractor.extractToDir(sevenZipBinary(), src, out);
+                    List<File> found = new ArrayList<>();
+                    collectRegularFiles(out, found, 0);
+                    for (File ef : found) {
+                        String base = safeName(ef.getName());
                         if (base.startsWith(".") || !isTrainAudioName(base)) continue;
                         File dst = uniqueChild(dir, base);
-                        try (OutputStream out = new FileOutputStream(dst)) { copyStream(z, out); }
-                        inZip++; added++;
+                        copyToFile(new FileInputStream(ef), dst);
+                        inArc++; added++;
                     }
+                } finally {
+                    ArchiveExtractor.deleteTreeQuietly(tmpRoot);
                 }
-                log("训练素材 ZIP「" + disp + "」内提取了 " + inZip + " 个音频文件");
+                log("训练素材压缩包「" + disp + "」内提取了 " + inArc + " 个音频文件");
             } else if (isTrainAudioName(lower)) {
                 File dst = uniqueChild(dir, disp);
                 try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(dst)) {
@@ -1665,7 +1713,7 @@ public class EngineService extends Service {
                 }
                 added++;
             } else {
-                log("跳过非音频文件（仅支持 wav/mp3/flac/ogg/m4a/aac/opus 或含它们的 zip）：" + disp);
+                log("跳过非音频文件（支持 wav/mp3/flac/ogg/m4a/aac/opus，或含它们的 zip/7z/rar/tar 压缩包）：" + disp);
             }
         }
         String msg = "本次新增 " + added + " 个训练音频到「" + cleanExpName(expName) + "」素材目录。\n" + describeTrainingInputs(expName);

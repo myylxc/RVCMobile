@@ -750,8 +750,8 @@ public class MainActivity extends Activity {
     private void buildModelsPage(LinearLayout col) {
         LinearLayout c = Ui.card(this);
         c.addView(Ui.title(this, "RVC 音色与索引管理"));
-        c.addView(Ui.text(this, "支持导入：\n• .pth → assets/weights/（官方音色模型）\n• .index → assets/indices/\n• .ckpt / .yaml → assets/pymss_weights/（PyMSS 分离权重）\n• .zip（自动识别包内上述文件）\n\n官方底模、HuBERT、AstraF0 与默认去伴奏模型已在初始化时离线装入对应官方目录。", 13, Ui.MUTED));
-        addBtn(c, "导入 .pth / .index / 分离权重 / ZIP", Ui.ACCENT, this::pickModelFiles);
+        c.addView(Ui.text(this, "支持导入：\n• 散文件：.pth → assets/weights/（音色模型）、.index → assets/indices/、.ckpt / .yaml → assets/pymss_weights/（PyMSS 分离权重）\n• 压缩包：支持 7z、zip、rar（含 RAR5）、tar、tar.gz / tgz、tar.xz、tar.bz2 等，自动解压并递归识别包内（含子文件夹、中文文件名）的上述模型文件，按类型自动放入对应目录。\n\n解压由内置 7-Zip 静态引擎完成（无需先初始化环境）。带密码加密的压缩包请先手动解压再导入散文件。\n官方底模、HuBERT、AstraF0 与默认去伴奏模型已在初始化时离线装入对应官方目录。", 13, Ui.MUTED));
+        addBtn(c, "导入模型（支持 .pth/.index/.7z/.zip/.rar/tar 等）", Ui.ACCENT, this::pickModelFiles);
         col.addView(c);
 
         LinearLayout listCard = Ui.card(this);
@@ -987,7 +987,7 @@ public class MainActivity extends Activity {
             it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(it, REQ_TRAIN_AUDIO);
         });
-        fullBtn(c1, "导入训练数据集 ZIP（自动解压包内音频到该实验素材目录）", Ui.ACCENT, () -> {
+        fullBtn(c1, "导入训练数据集压缩包（支持 zip / 7z / rar / tar 等，自动解压包内音频）", Ui.ACCENT, () -> {
             Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("*/*");
             startActivityForResult(it, REQ_TRAIN_ZIP);
@@ -1674,7 +1674,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.24"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.25"; }
     }
 
     private long currentVersionCode() {
