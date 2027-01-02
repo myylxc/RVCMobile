@@ -1,5 +1,7 @@
 package com.rvcmobile.app;
 
+import org.json.JSONObject;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ComponentName;
@@ -53,6 +55,22 @@ public class MainActivity extends Activity {
     private TextView logText;
     private ScrollView logScroll;
     private Spinner modelSpinner, formatSpinner;
+    private Spinner sepModelSpin, sepTypeSpin, sepFmtSpin;
+    private TextView sepInputTv, sepModelInfoTv, sepStatusTv;
+    private LinearLayout sepResultsBox;
+    private List<JSONObject> sepModels = new ArrayList<>();
+    private String sepInputStored = "", sepInputHost = "", sepInputDisp = "", sepResultsSig = "";
+    private final String[] sepTypeVals = {"", "bs_roformer", "mel_band_roformer", "vr", "htdemucs", "scnet", "bandit", "bandit_v2", "apollo", "demucs"};
+    private final String[] sepTypeLabels = {"自动识别（优先用目录/模型默认识别结果）", "bs_roformer", "mel_band_roformer", "vr", "htdemucs", "scnet", "bandit", "bandit_v2", "apollo", "demucs"};
+    private final Runnable sepTicker = new Runnable() {
+        @Override public void run() {
+            if (isFinishing()) return;
+            if (currentTab == 8 && engine != null) {
+                updateSepStatusAndResults(false);
+                main.postDelayed(this, 1000);
+            }
+        }
+    };
     private File[] modelFiles = new File[0];
     private String selectedModel = "", audioUri = "", audioName = "", selectedFormat = "wav";
     private boolean skipSeparation = false;
@@ -74,6 +92,7 @@ public class MainActivity extends Activity {
     private static final int REQ_AUDIO = 101, REQ_MODEL = 102, REQ_EXPORT = 103, REQ_ACCOMP = 106;
     private static final int REQ_ORT_ENGINE_ZIP = 110, REQ_QNN_SDK_ZIP = 111, REQ_RT_PERM = 112;
     private static final int REQ_TRAIN_AUDIO = 120, REQ_TRAIN_ZIP = 121;
+    private static final int REQ_SEP_AUDIO = 122;
     private String synthBackend = "pytorch";
     private String rtSelectedPth = "";
     private final int[] rtPitch = {0}, rtFormant = {0}, rtBlockMs = {160};
@@ -128,7 +147,7 @@ public class MainActivity extends Activity {
         accompDispName = prefs().getString("accompDispName", "");
         buildRootUi();
         int openTabExtra = getIntent().getIntExtra("openTab", 0);
-        if (openTabExtra > 0 && openTabExtra <= 6) showTab(openTabExtra);
+        if (openTabExtra > 0 && openTabExtra <= 8) showTab(openTabExtra);
         Intent si = new Intent(this, EngineService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(si); else startService(si);
         bindService(si, conn, Context.BIND_AUTO_CREATE);
@@ -156,6 +175,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         main.removeCallbacks(rtTicker);
         main.removeCallbacks(trainTicker);
+        main.removeCallbacks(sepTicker);
         main.removeCallbacks(dlTicker);
         try { if (dlDialog != null && dlDialog.isShowing()) dlDialog.dismiss(); } catch (Throwable ignored) {}
         if (player != null) { try { player.release(); } catch (Throwable ignored) {} player = null; }
@@ -180,7 +200,7 @@ public class MainActivity extends Activity {
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout tabs = new LinearLayout(this);
-        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声", "训练", "关于"};
+        String[] names = {"环境", "AI翻唱", "模型", "完整WebUI", "终端", "实时变声", "训练", "关于", "分离"};
         for (int i = 0; i < names.length; i++) {
             final int tab = i;
             Button b = Ui.button(this, names[i], i == 0 ? Ui.ACCENT : Color.parseColor("#25304A"));
@@ -222,6 +242,7 @@ public class MainActivity extends Activity {
     private void showTab(int tab) {
         main.removeCallbacks(rtTicker);
         main.removeCallbacks(trainTicker);
+        main.removeCallbacks(sepTicker);
         currentTab = tab;
         content.removeAllViews();
         LinearLayout col = new LinearLayout(this);
@@ -236,6 +257,7 @@ public class MainActivity extends Activity {
         else if (tab == 4) buildTerminalPage(col);
         else if (tab == 5) buildRealtimePage(col);
         else if (tab == 6) buildTrainingPage(col);
+        else if (tab == 8) { buildSepPage(col); main.postDelayed(sepTicker, 1000); }
         else buildAboutPage(col);
         refreshHeader(); refreshEnvStatus();
         if (currentTab == 5) { refreshRtStatusViews(); main.postDelayed(rtTicker, 1000); }
@@ -1438,6 +1460,266 @@ public class MainActivity extends Activity {
         if (engine != null) modelFiles = engine.listVoiceModels();
     }
 
+    private void buildSepPage(LinearLayout col) {
+        if (engine == null) { col.addView(Ui.text(this, "引擎服务连接中，请稍候…", 14, Ui.MUTED)); return; }
+        sepInputStored = prefs().getString("sepInputStored", "");
+        sepInputDisp = prefs().getString("sepInputDisp", "");
+        sepInputHost = prefs().getString("sepInputHost", "");
+        sepResultsSig = "";
+
+        LinearLayout c1 = Ui.card(this);
+        c1.addView(Ui.title(this, "1. 选择要分离的歌曲 / 音频"));
+        c1.addView(Ui.text(this, "把音乐里的人声与伴奏分开，也可以跑自己导入的其他 PyMSS 分离模型（去混响、提主旋律等）。模型会一次性处理整首歌并输出全部音轨。", 12, Ui.MUTED));
+        sepInputTv = Ui.text(this, sepInputDisp.isEmpty() ? "尚未选择音频" : "已选音频：" + sepInputDisp + "\n（可点「试听原声」核对）", 14, Ui.TEXT);
+        c1.addView(sepInputTv);
+        LinearLayout r1 = Ui.row(this);
+        Button pickB = Ui.button(this, "选择音频", Ui.ACCENT);
+        pickB.setOnClickListener(v -> { Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT); it.addCategory(Intent.CATEGORY_OPENABLE); it.setType("audio/*"); startActivityForResult(it, REQ_SEP_AUDIO); });
+        Button origB = Ui.button(this, "试听原声", Color.parseColor("#25304A"));
+        origB.setOnClickListener(v -> { if (sepInputHost.isEmpty()) toast("请先选择音频"); else playFile(sepInputHost, "原始音频"); });
+        r1.addView(pickB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        r1.addView(origB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        c1.addView(r1);
+        col.addView(c1);
+
+        LinearLayout c2 = Ui.card(this);
+        c2.addView(Ui.title(this, "2. 分离模型（内置 + 支持自己导入）"));
+        c2.addView(Ui.text(this, "默认使用离线包内置的 BS-RoFormer 人声/伴奏模型。也可导入网上下载的 PyMSS 模型：.ckpt 权重 + 配套 .yaml 配置会放进 assets/pymss_weights，程序按官方模型目录自动识别网络结构与音轨名。", 12, Ui.MUTED));
+        sepModelSpin = new Spinner(this);
+        sepModelSpin.setContentDescription("分离模型选择下拉框，含内置模型与自己导入的模型");
+        c2.addView(sepModelSpin);
+        sepModelInfoTv = Ui.text(this, "", 12, Ui.MUTED);
+        c2.addView(sepModelInfoTv);
+
+        LinearLayout r2 = Ui.row(this);
+        Button impB = Ui.button(this, "导入分离模型(.ckpt/.th/.yaml/压缩包)", Ui.GREEN);
+        impB.setOnClickListener(v -> { toast("可多选：同时勾选 .ckpt 和同名 .yaml 一起导入；压缩包请用 zip/7z/rar 格式"); pickModelFiles(); });
+        r2.addView(impB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
+        LinearLayout r2b = Ui.row(this);
+        Button refB = Ui.button(this, "刷新模型列表", Color.parseColor("#25304A"));
+        refB.setOnClickListener(v -> { refreshSepModels(null); toast("已刷新分离模型列表"); });
+        Button pairB = Ui.button(this, "手动配对 .yaml", Color.parseColor("#25304A"));
+        pairB.setOnClickListener(v -> showSepYamlPicker());
+        r2b.addView(refB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        r2b.addView(pairB, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        c2.addView(Ui.text(this, "网络结构 model_type（自动识别不准时才需要手动改）：", 12, Ui.MUTED));
+        sepTypeSpin = new Spinner(this);
+        sepTypeSpin.setContentDescription("模型网络结构 model_type 选择，默认自动识别");
+        ArrayAdapter<String> ta = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, sepTypeLabels);
+        ta.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sepTypeSpin.setAdapter(ta);
+        int savedT = prefs().getInt("sepTypeIdx", 0);
+        sepTypeSpin.setSelection(savedT >= 0 && savedT < sepTypeVals.length ? savedT : 0);
+        sepTypeSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> p, android.view.View v, int pos, long id) {
+                prefs().edit().putInt("sepTypeIdx", pos).apply();
+                updateSepModelInfo();
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        c2.addView(sepTypeSpin);
+
+        c2.addView(Ui.text(this, "导出音频格式（手机端推荐 wav，无损且通用）：", 12, Ui.MUTED));
+        sepFmtSpin = new Spinner(this);
+        sepFmtSpin.setContentDescription("分离输出音频格式选择");
+        String[] fmts = {"wav", "flac", "mp3", "m4a"};
+        ArrayAdapter<String> fa = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, fmts);
+        fa.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sepFmtSpin.setAdapter(fa);
+        String savedFmt = prefs().getString("sepFmt", "wav");
+        int fi = java.util.Arrays.asList(fmts).indexOf(savedFmt);
+        sepFmtSpin.setSelection(fi >= 0 ? fi : 0);
+        c2.addView(sepFmtSpin);
+        c2.addView(r2);
+        c2.addView(r2b);
+
+        col.addView(c2);
+
+        LinearLayout c3 = Ui.card(this);
+        c3.addView(Ui.title(this, "3. 开始分离、试听与保存"));
+        sepStatusTv = Ui.text(this, engine.sepStatus, 13, Ui.TEXT);
+        c3.addView(sepStatusTv);
+        Button startB = fullBtn(c3, "开始人声 / 伴奏分离", Color.parseColor("#1F7A4D"), () -> startSepFromUi());
+        startB.setContentDescription("开始运行所选模型的音频分离");
+        Button cancelB = fullBtn(c3, "取消当前分离任务", Color.parseColor("#A63B4F"), () -> { if (engine != null) engine.cancelSeparation(); });
+        sepResultsBox = new LinearLayout(this);
+        sepResultsBox.setOrientation(LinearLayout.VERTICAL);
+        c3.addView(sepResultsBox);
+        col.addView(c3);
+
+        // Restore last results list if present on disk
+        if (engine.sepLastFiles.isEmpty()) {
+            String lastDir = prefs().getString("sepLastDir", "");
+            File ld = lastDir.isEmpty() ? null : new File(lastDir);
+            if (ld != null && ld.isDirectory()) {
+                File[] fs = ld.listFiles((d, n) -> n.matches("(?i).*\\.(wav|flac|mp3|m4a)$") && !n.startsWith("."));
+                if (fs != null && fs.length > 0) {
+                    java.util.Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
+                    List<String> paths = new ArrayList<>();
+                    for (File f : fs) paths.add(f.getAbsolutePath());
+                    engine.sepLastFiles = paths;
+                }
+            }
+        }
+        refreshSepModels(prefs().getString("sepSelCkpt", ""));
+        updateSepStatusAndResults(true);
+    }
+
+    private void refreshSepModels(String preferCkpt) {
+        if (engine == null || sepModelSpin == null) return;
+        sepModels = engine.listSeparationModels();
+        List<String> labels = new ArrayList<>();
+        int sel = 0;
+        String wantCkpt = preferCkpt != null && !preferCkpt.isEmpty() ? preferCkpt : prefs().getString("sepSelCkpt", "");
+        for (int i = 0; i < sepModels.size(); i++) {
+            JSONObject o = sepModels.get(i);
+            labels.add("【" + o.optString("tag", "") + "】" + o.optString("label", "") + "（" + o.optString("modelType", "auto") + "）");
+            if (!wantCkpt.isEmpty() && wantCkpt.equals(o.optString("ckpt", ""))) sel = i;
+        }
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels.isEmpty() ? java.util.Collections.singletonList("（未找到分离模型）") : labels);
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sepModelSpin.setAdapter(ad);
+        sepModelSpin.setSelection(Math.min(sel, Math.max(0, sepModels.size() - 1)));
+        sepModelSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> p, android.view.View v, int pos, long id) {
+                if (pos >= 0 && pos < sepModels.size()) {
+                    prefs().edit().putString("sepSelCkpt", sepModels.get(pos).optString("ckpt", "")).apply();
+                    updateSepModelInfo();
+                }
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        updateSepModelInfo();
+    }
+
+    private JSONObject currentSepModel() {
+        int pos = sepModelSpin != null ? sepModelSpin.getSelectedItemPosition() : 0;
+        if (pos < 0 || pos >= sepModels.size()) return sepModels.isEmpty() ? null : sepModels.get(0);
+        return sepModels.get(pos);
+    }
+
+    private void updateSepModelInfo() {
+        if (sepModelInfoTv == null) return;
+        JSONObject m = currentSepModel();
+        if (m == null) { sepModelInfoTv.setText("暂无模型信息"); return; }
+        String dir = engine != null ? new File(new File(getFilesDir(), "rvc-rootfs/opt/rvc/RVC"), "assets/pymss_weights").getAbsolutePath() : "";
+        boolean ckOk = !dir.isEmpty() && new File(dir, m.optString("ckpt", "")).isFile();
+        String y = m.optString("yaml", "");
+        boolean yOk = !dir.isEmpty() && !y.isEmpty() && new File(dir, y).isFile();
+        StringBuilder sb = new StringBuilder();
+        sb.append("权重：").append(m.optString("ckpt", "")).append(ckOk ? "（已就绪）" : "（文件尚未就位，请先完成离线初始化或导入模型）").append("\n");
+        sb.append("配套配置 .yaml：").append(y.isEmpty() ? "未匹配到" : y + (yOk ? "（已就绪）" : "（未找到文件）")).append("\n");
+        int tIdx = sepTypeSpin != null ? sepTypeSpin.getSelectedItemPosition() : 0;
+        String ov = tIdx >= 0 && tIdx < sepTypeVals.length ? sepTypeVals[tIdx] : "";
+        sb.append("模型类型 model_type：").append(!ov.isEmpty() ? ov + "（手动指定）" : m.optString("modelType", "auto"));
+        if (!m.optBoolean("installed", true)) sb.append("\n提示：模型文件或 .yaml 未就绪。若你导入的 .ckpt 与 .yaml 文件名不一样，点「手动配对 .yaml」指定配置文件即可。");
+        sepModelInfoTv.setText(sb.toString());
+    }
+
+    private void showSepYamlPicker() {
+        JSONObject m = currentSepModel();
+        if (m == null || engine == null) { toast("请先选择模型"); return; }
+        List<String> ys = engine.listSeparationYamls();
+        if (ys.isEmpty()) { toast("assets/pymss_weights 中还没有 .yaml 文件，请先点「导入分离模型」导入 .yaml 配置文件"); return; }
+        String ck = m.optString("ckpt", "");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("为「" + ck + "」选择配套 .yaml")
+                .setItems(ys.toArray(new String[0]), (d, which) -> {
+                    engine.rememberSepYamlPair(ck, ys.get(which));
+                    refreshSepModels(ck);
+                    toast("已配对 " + ck + " → " + ys.get(which));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void startSepFromUi() {
+        if (engine == null) return;
+        if (sepInputStored.isEmpty()) { toast("请先选择要分离的音频"); return; }
+        if (engine.sepBusy) { toast("分离任务正在运行中"); return; }
+        JSONObject m = currentSepModel();
+        if (m == null) { toast("请选择分离模型"); return; }
+        int tIdx = sepTypeSpin != null ? sepTypeSpin.getSelectedItemPosition() : 0;
+        String mtOverride = tIdx >= 0 && tIdx < sepTypeVals.length ? sepTypeVals[tIdx] : "";
+        String fmt = sepFmtSpin != null && sepFmtSpin.getSelectedItem() != null ? sepFmtSpin.getSelectedItem().toString() : "wav";
+        prefs().edit().putString("sepFmt", fmt).apply();
+        engine.startSeparation(sepInputStored, m, mtOverride, fmt, sepInputDisp.isEmpty() ? "audio" : sepInputDisp);
+        updateSepStatusAndResults(true);
+    }
+
+    private void updateSepStatusAndResults(boolean force) {
+        if (engine == null || sepStatusTv == null) return;
+        if (!sepStatusTv.getText().toString().equals(engine.sepStatus)) sepStatusTv.setText(engine.sepStatus);
+        List<String> files = engine.sepLastFiles;
+        StringBuilder sig = new StringBuilder();
+        for (String p : files) sig.append(p).append("|");
+        String s = sig.toString();
+        if (!force && s.equals(sepResultsSig)) return;
+        sepResultsSig = s;
+        if (sepResultsBox == null) return;
+        sepResultsBox.removeAllViews();
+        if (files.isEmpty()) return;
+        Button saveAll = fullBtn(sepResultsBox, "一键全部保存到系统音乐目录（Music/RVCMobile）", Ui.ACCENT, () -> saveSepTracksToMusic(files));
+        saveAll.setContentDescription("一键将全部 " + files.size() + " 个分离音轨保存到系统音乐文件夹");
+        for (String path : files) {
+            File f = new File(path);
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
+            String pretty = f.getName();
+            box.addView(Ui.text(this, pretty + "\n大小：" + String.format(java.util.Locale.ROOT, "%.2f", f.length() / 1048576.0) + " MB", 14, Ui.TEXT));
+            LinearLayout rr = Ui.row(this);
+            Button pb = Ui.button(this, "试听此音轨", Ui.ACCENT);
+            pb.setOnClickListener(v -> playFile(path, pretty));
+            Button sb = Ui.button(this, "另存为到指定位置…", Color.parseColor("#25304A"));
+            sb.setOnClickListener(v -> exportFile(path, f.getName()));
+            rr.addView(pb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            rr.addView(sb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+            box.addView(rr);
+            sepResultsBox.addView(box);
+        }
+    }
+
+    private void saveSepTracksToMusic(List<String> paths) {
+        if (paths == null || paths.isEmpty()) { toast("暂无可保存的分离音轨"); return; }
+        if (Build.VERSION.SDK_INT < 29) { toast("当前安卓版本请用每个音轨下方的「另存为到指定位置…」逐个保存"); return; }
+        toast("正在写入系统 Music/RVCMobile 目录…");
+        new Thread(() -> {
+            int ok = 0;
+            String err = "";
+            for (String p : paths) {
+                File f = new File(p);
+                if (!f.isFile()) continue;
+                android.net.Uri u = null;
+                try {
+                    android.content.ContentValues cv = new android.content.ContentValues();
+                    String nm = f.getName();
+                    cv.put(android.provider.MediaStore.Audio.Media.DISPLAY_NAME, nm);
+                    String ext = extOf(nm, "wav");
+                    cv.put(android.provider.MediaStore.Audio.Media.MIME_TYPE, "flac".equals(ext) ? "audio/flac" : ("mp3".equals(ext) ? "audio/mpeg" : ("m4a".equals(ext) ? "audio/mp4" : "audio/wav")));
+                    cv.put(android.provider.MediaStore.Audio.Media.RELATIVE_PATH, android.os.Environment.DIRECTORY_MUSIC + "/RVCMobile");
+                    cv.put(android.provider.MediaStore.Audio.Media.IS_PENDING, 1);
+                    u = getContentResolver().insert(android.provider.MediaStore.Audio.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY), cv);
+                    if (u == null) throw new java.io.IOException("无法创建媒体文件");
+                    try (InputStream in = new FileInputStream(f); OutputStream out = getContentResolver().openOutputStream(u)) {
+                        byte[] b = new byte[65536]; int n;
+                        while ((n = in.read(b)) > 0) out.write(b, 0, n);
+                    }
+                    android.content.ContentValues done = new android.content.ContentValues();
+                    done.put(android.provider.MediaStore.Audio.Media.IS_PENDING, 0);
+                    getContentResolver().update(u, done, null, null);
+                    ok++;
+                } catch (Throwable t) {
+                    err = String.valueOf(t.getMessage());
+                    try { if (u != null) getContentResolver().delete(u, null, null); } catch (Throwable ignored) {}
+                }
+            }
+            final int okF = ok; final String errF = err;
+            main.post(() -> toast(okF > 0 ? "已保存 " + okF + " 个音轨到「内部存储/Music/RVCMobile」（文件管理/音乐 App 可见）" : "保存失败：" + errF));
+        }).start();
+    }
+
     private void pickModelFiles() {
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         it.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1485,6 +1767,23 @@ public class MainActivity extends Activity {
                 audioUri = u.toString();
                 audioName = engine != null ? engine.queryDisplayName(u) : "audio";
                 if (audioLabel != null) audioLabel.setText("已选：" + audioName);
+            }
+        } else if (requestCode == REQ_SEP_AUDIO) {
+            Uri u = data.getData();
+            if (u != null && engine != null) {
+                final String disp = engine.queryDisplayName(u);
+                toast("正在复制所选音频到本地工作目录…");
+                new Thread(() -> {
+                    try {
+                        String stored = engine.copyUriToSharedInputs(u, "sep_in");
+                        sepInputStored = stored; sepInputDisp = disp;
+                        sepInputHost = new File(new File(getFilesDir(), "rvc-rootfs/mnt/rvc/inputs"), stored).getAbsolutePath();
+                        prefs().edit().putString("sepInputStored", stored).putString("sepInputDisp", disp).putString("sepInputHost", sepInputHost).apply();
+                        main.post(() -> { if (sepInputTv != null) sepInputTv.setText("已选音频：" + disp + "\n（可点右侧「试听原声」核对）"); });
+                    } catch (Throwable t) {
+                        main.post(() -> toast("音频读取失败：" + t.getMessage()));
+                    }
+                }).start();
             }
         } else if (requestCode == REQ_ACCOMP) {
             Uri u = data.getData();
@@ -1554,7 +1853,7 @@ public class MainActivity extends Activity {
                         engine.importUri(u, engine.queryDisplayName(u));
                     } catch (Throwable t) { engine.log("导入失败：" + t.getMessage()); }
                 }
-                main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); });
+                main.post(() -> { refreshModels(); if (currentTab == 2) showTab(2); else if (currentTab == 8) { refreshSepModels(null); toast("分离模型列表已刷新"); } });
             }).start();
         } else if (requestCode == REQ_TRAIN_AUDIO || requestCode == REQ_TRAIN_ZIP) {
             final List<Uri> uris = new ArrayList<>();
@@ -1674,7 +1973,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.27"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.28"; }
     }
 
     private long currentVersionCode() {

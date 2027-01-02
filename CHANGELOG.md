@@ -1,3 +1,9 @@
+## v1.0.28（versionCode 29，2027-01-02）
+- 新增独立「分离」页（底部标签栏最右侧「分离」标签）：不依赖翻唱流程，单独对任意歌曲/音频做人声与伴奏分离（也可跑提主旋律、去混响等其他 PyMSS 分离模型）。
+- 支持导入并使用自己的分离模型：可导入 `.ckpt`（或 `.th`）+ 配套 `.yaml`（单文件多选或 zip/7z/rar 等压缩包），自动放入 `assets/pymss_weights/` 并自动出现在分离模型下拉框中；支持「手动配对 .yaml」处理权重与配置文件不同名的情况，也支持手动覆盖 `model_type`（自动识别优先查官方 `model_catalog.json` 319 项模型目录与文件名特征）。
+- 新独立分离脚本 `separate_tool.py`：直接调用 `pymss.MSSeparator` 保存模型返回的全部音轨（中文友好文件名），不受固定双音轨名限制；输出格式可选 wav / flac / mp3 / m4a；分离过程可取消、实时输出日志与状态。
+- 分离结果支持逐轨「试听」「另存为到指定位置（系统保存对话框）」，以及一键免弹窗保存全部音轨到系统音乐目录 `内部存储/Music/RVCMobile`。
+
 ## v1.0.27（versionCode 28，2027-01-02）—— 修复 proot 内 `env: 'x' No such file or directory` 导致沙箱解压退出码 127
 
 - **根因**：v1.0.26 的 proot 沙箱方式退出码 127（`/usr/bin/env: 'x': No such file or directory`）是因为 Android 11+ 应用 `nativeLibraryDir` 路径形如 `/data/app/~~xxxx==/com.rvcmobile.app-yyyy==/lib/arm64/lib7zz.so`，**含有 `=` 号**。proot 命令通过 `/usr/bin/env ... <命令> <参数>` 传递 guest 程序时，`env` 把带 `=` 的二进制路径误判为 `变量=值` 赋值吞掉，转而去执行下一个参数 `x`（7-Zip 的解压子命令），于是报 `x` 找不到。

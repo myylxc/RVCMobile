@@ -1199,6 +1199,281 @@ public class EngineService extends Service {
     }
 
     /** Copies an audio Uri into shared inputs so resume can access it without SAF permission. Returns stored filename. */
+    // ---------------- Standalone vocal / accompaniment separation (built-in + user-imported PyMSS models) ----------------
+    public volatile boolean sepBusy = false;
+    public volatile String sepStatus = "尚未开始分离";
+    private volatile boolean sepCancel = false;
+    private volatile Process sepProcess = null;
+    public volatile List<String> sepLastFiles = new ArrayList<>();
+    private volatile String sepLastJobDir = "";
+
+    private static final String[][] SEP_PRESETS = {
+        {"vocals-bs-roformer-368", "去伴奏（人声+伴奏分离，离线内置）", "bs_roformer", "model_bs_roformer_ep_368_sdr_12.9628.ckpt", "model_bs_roformer_ep_368_sdr_12.9628.yaml", "264600"},
+        {"vocals-bs-roformer-317", "去伴奏（激进版 BS-RoFormer 317）", "bs_roformer", "model_bs_roformer_ep_317_sdr_12.9755.ckpt", "model_bs_roformer_ep_317_sdr_12.9755.yaml", "176400"},
+        {"karaoke-mel-roformer-10.1956", "提主旋律（卡拉OK 人声/伴奏）", "mel_band_roformer", "model_mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt", "config_mel_band_roformer_karaoke.yaml", "264600"},
+        {"dereverb-less-aggressive-18.8050", "去混响（温和）", "mel_band_roformer", "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt", "dereverb_mel_band_roformer_anvuew.yaml", "176400"},
+        {"dereverb-anvuew-19.1729", "去混响（激进）", "mel_band_roformer", "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt", "dereverb_mel_band_roformer_anvuew.yaml", "176400"},
+    };
+
+    private JSONArray loadPymssCatalog() {
+        File f = new File(rootfs, "opt/rvc/RVC/tools/pymss/resources/model_catalog.json");
+        if (!f.isFile()) return new JSONArray();
+        try {
+            JSONObject o = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+            JSONArray arr = o.optJSONArray("models");
+            return arr != null ? arr : new JSONArray();
+        } catch (Throwable t) {
+            return new JSONArray();
+        }
+    }
+
+    private JSONObject matchCatalogForCkpt(String ckptName, JSONArray catalog) {
+        String bn = ckptName.toLowerCase(java.util.Locale.ROOT);
+        String stem = bn.endsWith(".ckpt") ? bn.substring(0, bn.length() - 5) : bn;
+        for (int i = 0; i < catalog.length(); i++) {
+            JSONObject o = catalog.optJSONObject(i);
+            if (o == null) continue;
+            String name = o.optString("name", "").toLowerCase(java.util.Locale.ROOT);
+            String rel = o.optString("relpath", "");
+            String relBase = new File(rel).getName().toLowerCase(java.util.Locale.ROOT);
+            if (bn.equals(name) || bn.equals(relBase) || bn.equals(stem)) return o;
+            JSONArray al = o.optJSONArray("aliases");
+            if (al != null) {
+                for (int j = 0; j < al.length(); j++) {
+                    String a = al.optString(j, "").toLowerCase(java.util.Locale.ROOT);
+                    if (!a.isEmpty() && (bn.equals(a) || stem.equals(a))) return o;
+                }
+            }
+        }
+        return null;
+    }
+
+    private String guessTypeFromCkptName(String name) {
+        String l = name.toLowerCase(java.util.Locale.ROOT).replace('-', '_');
+        if (l.contains("mel_band_roformer") || l.contains("melband") || l.contains("mel_roformer")) return "mel_band_roformer";
+        if (l.contains("bs_roformer") || l.contains("bsroformer")) return "bs_roformer";
+        if (l.contains("bandit_v2") || l.contains("banditv2")) return "bandit_v2";
+        if (l.contains("bandit")) return "bandit";
+        if (l.contains("htdemucs") || l.contains("ht_demucs") || l.contains("hdemucs")) return "htdemucs";
+        if (l.contains("demucs")) return "demucs";
+        if (l.contains("tasnet")) return "legacy_tasnet";
+        if (l.contains("scnet")) return "scnet";
+        if (l.contains("apollo")) return "apollo";
+        if (l.startsWith("1band") || l.startsWith("2band") || l.startsWith("3band") || l.startsWith("4band") || l.startsWith("vr_")) return "vr";
+        return "auto";
+    }
+
+    private String pickYamlForCkpt(File dir, String ckptName, JSONArray catalog) {
+        String manual = getPrefs().getString("sep_yaml_for_" + ckptName, "");
+        if (!manual.isEmpty() && new File(dir, manual).isFile()) return manual;
+        String same = ckptName.replaceAll("(?i)\\.(ckpt|th)$", ".yaml");
+        if (new File(dir, same).isFile()) return same;
+        JSONObject cat = matchCatalogForCkpt(ckptName, catalog);
+        if (cat != null) {
+            String cfg = new File(cat.optString("config_relpath", "")).getName();
+            if (!cfg.isEmpty() && new File(dir, cfg).isFile()) return cfg;
+        }
+        File[] yamls = dir.listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".yaml"));
+        if (yamls != null && yamls.length == 1) return yamls[0].getName();
+        return "";
+    }
+
+    /** Lists built-in default separator, any installed official separators, and all user-imported .ckpt models. */
+    public List<JSONObject> listSeparationModels() {
+        List<JSONObject> out = new ArrayList<>();
+        File dir = new File(rvcDir, "assets/pymss_weights");
+        JSONArray catalog = loadPymssCatalog();
+        java.util.Set<String> seenCkpt = new java.util.HashSet<>();
+        try {
+            for (int i = 0; i < SEP_PRESETS.length; i++) {
+                String[] sp = SEP_PRESETS[i];
+                File ck = new File(dir, sp[3]);
+                File yf = new File(dir, sp[4]);
+                boolean installed = ck.isFile() && yf.isFile();
+                // Keep default built-in model visible always; list other official presets once their weights exist.
+                if (i > 0 && !installed) continue;
+                JSONObject o = new JSONObject();
+                o.put("key", "preset:" + sp[0]);
+                o.put("tag", i == 0 ? "内置默认" : "官方预设");
+                o.put("label", sp[1]);
+                o.put("ckpt", sp[3]);
+                o.put("yaml", sp[4]);
+                o.put("modelType", sp[2]);
+                o.put("overlap", Integer.parseInt(sp[5]));
+                o.put("batch", 1);
+                o.put("installed", installed);
+                out.add(o);
+                seenCkpt.add(sp[3].toLowerCase(java.util.Locale.ROOT));
+            }
+            File[] cks = dir.listFiles((d, n) -> { String ln = n.toLowerCase(java.util.Locale.ROOT); return ln.endsWith(".ckpt") || ln.endsWith(".th"); });
+            if (cks != null) {
+                java.util.Arrays.sort(cks, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                for (File cf : cks) {
+                    if (seenCkpt.contains(cf.getName().toLowerCase(java.util.Locale.ROOT))) continue;
+                    String yaml = pickYamlForCkpt(dir, cf.getName(), catalog);
+                    JSONObject cat = matchCatalogForCkpt(cf.getName(), catalog);
+                    String mt = cat != null && !cat.optString("model_type", "").isEmpty()
+                            ? cat.optString("model_type") : guessTypeFromCkptName(cf.getName());
+                    JSONObject o = new JSONObject();
+                    o.put("key", "ckpt:" + cf.getName());
+                    o.put("tag", "自导入");
+                    o.put("label", cf.getName().replaceAll("(?i)\\.(ckpt|th)$", "") + (yaml.isEmpty() ? "（缺.yaml配置，请点手动配对）" : ""));
+                    o.put("ckpt", cf.getName());
+                    o.put("yaml", yaml);
+                    o.put("modelType", mt);
+                    o.put("overlap", 0);
+                    o.put("batch", 1);
+                    o.put("installed", !yaml.isEmpty());
+                    out.add(o);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    public List<String> listSeparationYamls() {
+        List<String> list = new ArrayList<>();
+        File dir = new File(rvcDir, "assets/pymss_weights");
+        File[] ys = dir.listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".yaml"));
+        if (ys != null) {
+            java.util.Arrays.sort(ys, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (File f : ys) list.add(f.getName());
+        }
+        return list;
+    }
+
+    public void rememberSepYamlPair(String ckptName, String yamlName) {
+        getPrefs().edit().putString("sep_yaml_for_" + ckptName, yamlName).apply();
+    }
+
+    public synchronized void startSeparation(String inputStoredName, JSONObject modelOpt, String modelTypeOverride, String format, String dispName) {
+        if (sepBusy) { log("已有分离任务在运行"); return; }
+        if (isBusy()) { log("其他主任务运行中：" + getBusyLabel() + "，请先完成或停止后再分离"); return; }
+        File inFile = new File(new File(sharedDir, "inputs"), new File(inputStoredName).getName());
+        String ckptName = modelOpt != null ? new File(modelOpt.optString("ckpt", "")).getName() : "";
+        String yamlName = modelOpt != null ? new File(modelOpt.optString("yaml", "")).getName() : "";
+        File pyFile = new File(rootfs, "opt/rvc/scripts/separate_tool.py");
+        File pyBin = new File(rootfs, "opt/conda/envs/rvc/bin/python");
+        if (!inFile.isFile()) { sepStatus = "分离失败：找不到所选输入音频，请重新选择音频。"; log(sepStatus); notifyChanged(); return; }
+        if (ckptName.isEmpty() || !new File(new File(rvcDir, "assets/pymss_weights"), ckptName).isFile()) {
+            sepStatus = "分离失败：模型权重不存在，请先导入 .ckpt 权重或先完成离线初始化。"; log(sepStatus); notifyChanged(); return;
+        }
+        if (yamlName.isEmpty() || !new File(new File(rvcDir, "assets/pymss_weights"), yamlName).isFile()) {
+            sepStatus = "分离失败：未配对 .yaml 配置。请为「" + ckptName + "」点「手动配对 .yaml」或先导入配套配置文件。"; log(sepStatus); notifyChanged(); return;
+        }
+        if (!pyBin.isFile()) { sepStatus = "分离失败：离线 Python 环境尚未就绪，请先去「环境」页完成离线初始化。"; log(sepStatus); notifyChanged(); return; }
+
+        syncRuntimeScripts();
+        if (!pyFile.isFile()) { sepStatus = "分离失败：分离脚本未同步到环境（/opt/rvc/scripts/separate_tool.py 缺失）。"; log(sepStatus); notifyChanged(); return; }
+
+        sepBusy = true;
+        sepCancel = false;
+        sepLastFiles = new ArrayList<>();
+        sepStatus = "准备分离：" + dispName;
+        final String jobName = "job_" + System.currentTimeMillis();
+        final File hostOutDir = new File(sharedDir, "sep_outputs/" + jobName);
+        hostOutDir.mkdirs();
+        final String guestOut = "/mnt/rvc/sep_outputs/" + jobName;
+        final String ckF = ckptName, yF = yamlName, inName = new File(inputStoredName).getName(), fmt = format;
+        final String basePrefix;
+        String stem = dispName == null ? "audio" : dispName.replaceAll("\\.[^.]+$", "");
+        String clean = stem.replaceAll("[^0-9A-Za-z\\u4e00-\\u9fa5_-]", "_");
+        basePrefix = (clean.isEmpty() ? "audio" : clean.length() > 32 ? clean.substring(0, 32) : clean);
+        final String mt = (modelTypeOverride != null && !modelTypeOverride.trim().isEmpty()) ? modelTypeOverride
+                : (modelOpt != null && !modelOpt.optString("modelType", "auto").isEmpty() ? modelOpt.optString("modelType", "auto") : "auto");
+        final int overlap = modelOpt != null ? modelOpt.optInt("overlap", 0) : 0;
+        final int batch = modelOpt != null ? modelOpt.optInt("batch", 1) : 1;
+        final int th = getPrefs().getInt("threads", defaultThreads());
+        acquireWake();
+        notifyChanged();
+
+        new Thread(() -> {
+            Process p = null;
+            int code = -1;
+            String tail = "";
+            try {
+                String weightsGuest = "/opt/rvc/RVC/assets/pymss_weights/";
+                List<String> guest = new ArrayList<>();
+                java.util.Collections.addAll(guest, "/opt/conda/envs/rvc/bin/python", "-u", "/opt/rvc/scripts/separate_tool.py",
+                        "--input", "/mnt/rvc/inputs/" + inName,
+                        "--ckpt", weightsGuest + ckF,
+                        "--yaml", weightsGuest + yF,
+                        "--model-type", mt,
+                        "--out-dir", guestOut,
+                        "--format", fmt,
+                        "--name-prefix", basePrefix,
+                        "--overlap-size", String.valueOf(overlap),
+                        "--batch-size", String.valueOf(batch),
+                        "--threads", String.valueOf(th),
+                        "--result-json", guestOut + "/result.json");
+                ProcessBuilder pb = new ProcessBuilder(buildProotArgs(guest, "/opt/rvc/RVC"));
+                pb.directory(hostOutDir);
+                pb.redirectErrorStream(true);
+                pb.environment().putAll(prootOuterEnv());
+                p = pb.start();
+                sepProcess = p;
+                log("开始独立分离：模型=" + ckF + "，配置=" + yF);
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        final String ln = line.trim();
+                        if (!ln.isEmpty()) {
+                            log(ln);
+                            tail = (tail + "\n" + ln).length() > 1600 ? (tail + "\n" + ln).substring(Math.max(0, (tail + "\n" + ln).length() - 1600)) : (tail + "\n" + ln);
+                            if (ln.startsWith("[分离]")) sepStatus = ln;
+                        }
+                    }
+                }
+                code = p.waitFor();
+            } catch (Throwable t) {
+                log("分离异常：" + t.getMessage());
+                tail = String.valueOf(t.getMessage());
+            } finally {
+                sepProcess = null;
+            }
+            sepBusy = false;
+            try { releaseWake(); } catch (Throwable ignored) {}
+            if (sepCancel) {
+                sepStatus = "已取消分离（已生成的临时文件保留在分离输出目录）。";
+            } else if (code == 0) {
+                List<String> files = new ArrayList<>();
+                JSONObject rj = readJsonFile(new File(hostOutDir, "result.json"));
+                JSONArray tracks = rj != null ? rj.optJSONArray("tracks") : null;
+                if (tracks != null) {
+                    for (int i = 0; i < tracks.length(); i++) {
+                        JSONObject t = tracks.optJSONObject(i);
+                        if (t == null) continue;
+                        File f = new File(hostOutDir, t.optString("fileName", ""));
+                        if (f.isFile()) files.add(f.getAbsolutePath());
+                    }
+                }
+                sepLastFiles = files;
+                sepLastJobDir = hostOutDir.getAbsolutePath();
+                getPrefs().edit().putString("sepLastDir", sepLastJobDir).apply();
+                if (files.isEmpty()) {
+                    sepStatus = "分离进程结束，但未找到生成的音轨文件，请查看日志。";
+                } else {
+                    sepStatus = "分离完成！共 " + files.size() + " 个音轨（用时见上方日志）。可逐个试听或保存，也可一键全部存到 Music/RVCMobile。";
+                }
+            } else {
+                String lastLine = tail.replaceAll("\\s+", " ").trim();
+                if (lastLine.length() > 220) lastLine = lastLine.substring(lastLine.length() - 220);
+                sepStatus = "分离失败（退出码 " + code + (sepCancel ? "，已手动取消" : "") + "）：" + lastLine;
+            }
+            log(sepStatus);
+            notifyChanged();
+        }, "rvc-separate").start();
+    }
+
+    public void cancelSeparation() {
+        if (!sepBusy) return;
+        sepCancel = true;
+        sepStatus = "正在取消分离…";
+        Process p = sepProcess;
+        if (p != null) killProcessTree(p);
+        notifyChanged();
+    }
+
     public String copyUriToSharedInputs(Uri uri, String prefix) throws Exception {
         File inputsDir = new File(sharedDir, "inputs");
         inputsDir.mkdirs();
@@ -1428,7 +1703,7 @@ public class EngineService extends Service {
                 File destDir = null;
                 if (bl.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
                 else if (bl.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
-                else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
+                else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml") || bl.endsWith(".th")) destDir = new File(rvcDir, "assets/pymss_weights");
                 if (destDir != null) {
                     destDir.mkdirs();
                     File outF = new File(destDir, safeName(base));
@@ -1474,7 +1749,7 @@ public class EngineService extends Service {
                     File destDir = null;
                     if (bl.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
                     else if (bl.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
-                    else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
+                    else if (bl.endsWith(".ckpt") || bl.endsWith(".yaml") || bl.endsWith(".th")) destDir = new File(rvcDir, "assets/pymss_weights");
                     if (destDir != null) {
                         destDir.mkdirs();
                         File outF = new File(destDir, safeName(bn));
@@ -1491,7 +1766,7 @@ public class EngineService extends Service {
             File destDir;
             if (lower.endsWith(".pth")) destDir = new File(rvcDir, "assets/weights");
             else if (lower.endsWith(".index")) destDir = new File(rvcDir, "assets/indices");
-            else if (lower.endsWith(".ckpt") || lower.endsWith(".yaml")) destDir = new File(rvcDir, "assets/pymss_weights");
+            else if (lower.endsWith(".ckpt") || lower.endsWith(".yaml") || lower.endsWith(".th")) destDir = new File(rvcDir, "assets/pymss_weights");
             else throw new IOException("仅支持导入 .pth、.index、.ckpt、.yaml 单文件，或包含它们的压缩包（.7z / .zip / .rar / .tar / .tar.gz / .tar.xz / .tar.bz2 等）");
             destDir.mkdirs();
             File outF = new File(destDir, name);
@@ -1571,7 +1846,7 @@ public class EngineService extends Service {
 
     /** Copies bundled Python pipeline scripts from APK assets into rootfs so thin updates refresh scripts too. */
     public void syncRuntimeScripts() {
-        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py", "export_hubert_onnx.py", "training_runner.py", "train_official_entry.py"};
+        String[] names = {"cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py", "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py", "export_hubert_onnx.py", "training_runner.py", "train_official_entry.py", "separate_tool.py"};
         File dir = new File(rootfs, "opt/rvc/scripts");
         dir.mkdirs();
         byte[] buf = new byte[16384];
