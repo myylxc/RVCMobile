@@ -37,7 +37,9 @@ def main():
     mapping = []
     if args.from_runtime:
         rt = Path(args.from_runtime).resolve() / "runtime"
-        for fn in ("cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py"):
+        for fn in ("cover_pipeline.py", "cover_separate_step.py", "rvc_cli_threaded.py",
+                   "onnx_synth_common.py", "export_onnx_synth.py", "realtime_voice_server.py",
+                   "export_hubert_onnx.py", "training_runner.py", "train_official_entry.py"):
             if (rt / fn).is_file():
                 mapping.append((f"opt/rvc/scripts/{fn}", rt / fn))
     for item in args.file:

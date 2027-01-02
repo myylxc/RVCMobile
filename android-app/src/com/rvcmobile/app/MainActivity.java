@@ -1630,7 +1630,7 @@ public class MainActivity extends Activity {
     }
 
     // ---- About & GitHub update (v1.0.20) ----
-    private TextView upStatusText, upNotesText;
+    private TextView upStatusText, upNotesText, patchStatusText;
     private android.widget.EditText gpProxyEdit;
     private String upStatusStr = "尚未检查更新（通过 GitHub Releases 在线检查与下载）";
     private String upNotesStr = "";
@@ -1640,7 +1640,7 @@ public class MainActivity extends Activity {
     private UpdateManager.AssetInfo lastAsset = null;
 
     private String currentVersionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.20"; }
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable t) { return "1.0.21"; }
     }
 
     private long currentVersionCode() {
@@ -1685,9 +1685,8 @@ public class MainActivity extends Activity {
 
         TextView authorTv = Ui.text(this, "作者：梦月（YumeLuna）", 16, Ui.TEXT);
         authorTv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        authorTv.setContentDescription("作者：梦月，英文名 YumeLuna");
+        authorTv.setContentDescription("作者：梦月");
         c1.addView(authorTv);
-        c1.addView(Ui.text(this, "英文名由来：YumeLuna = Yume（日语「梦」的音译） + Luna（拉丁语/英语常用「月亮」词根），合起来正好是「梦月」。", 12, Ui.MUTED));
 
         TextView mailTv = Ui.text(this, "联系方式：shuyve@qq.com", 14, Ui.TEXT);
         mailTv.setTextIsSelectable(true);
@@ -1795,6 +1794,25 @@ public class MainActivity extends Activity {
         c2.addView(Ui.text(this, "代理说明：上方输入框里的前缀就是最终生效代理（填 http/https 前缀均可，自动补 /），留空即直连；也可在下拉里一键选实测可用的优质公益代理。「复制更新包下载直链」复制的是 GitHub 官方原始直链。公益代理由第三方维护、随时可能失效或变慢，失效时可换一个或选直连。", 12, Ui.MUTED));
         c2.addView(Ui.text(this, "更新安全说明：下载在后台线程进行（带进度与取消），完成后自动下载 Release 里的 SHA256SUMS.txt 并核对 APK 的 SHA-256 哈希，哈希不一致自动删除绝不安装。系统拉起安装器时若尚未允许「安装未知应用」，按提示授权后回到本页点「安装已下载的更新包」即可。覆盖安装请勿卸载旧版（卸载会清空离线环境）。", 12, Ui.MUTED));
         col.addView(c2);
+
+        LinearLayout cPatch = Ui.card(this);
+        cPatch.addView(Ui.title(this, "zip 脚本补丁更新（不重装 APK）"));
+        cPatch.addView(Ui.text(this, "适合只改 Python 脚本/推理逻辑的小更新（几 KB～几百 KB）。直接从 GitHub 最新 Release 下载脚本补丁 zip，走上面配好的代理与失败回退开关，校验官方 SHA256SUMS 后由 App 内建补丁引擎逐文件核对哈希并原子替换 opt/rvc/ 与 Python 依赖目录，无需弹出系统安装器。补丁写入 overlay 持久化保存，重启后依然有效。注意：只改脚本能生效，涉及 Java 界面/权限/原生库的改动仍需用上方精简 APK 覆盖更新。", 12, Ui.MUTED));
+        patchStatusText = Ui.text(this, prefs().getString("lastPatchResult", "尚未通过在线 zip 补丁更新过。应用补丁前请确保没有正在进行的翻唱或训练任务。"), 12, Ui.TEXT);
+        patchStatusText.setTextIsSelectable(true);
+        patchStatusText.setContentDescription("zip 脚本补丁应用状态");
+        cPatch.addView(patchStatusText);
+        fullBtn(cPatch, "在线检查并应用最新 zip 脚本补丁（不重装 APK）", Ui.GREEN, () -> checkAndApplyLatestPatchZip(false));
+        fullBtn(cPatch, "手动选择 Release 中的补丁 zip 下载更新", Color.parseColor("#25304A"), () -> checkAndApplyLatestPatchZip(true));
+        fullBtn(cPatch, "应用已下载到本地的补丁 zip", Ui.GREEN, () -> applySavedPatchZip());
+        fullBtn(cPatch, "选择本地补丁 zip 导入（同环境页原功能）", Color.parseColor("#25304A"), () -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            startActivityForResult(it, 104);
+        });
+        cPatch.addView(Ui.text(this, "提示：补丁 zip 的文件名形如 RVCMobile-patch-vX.Y.Z.zip（排除了 ort-qnn-engine 加速引擎包）。应用后新启动的翻唱/训练立即使用新脚本；正在运行的实时变声需停止后重新开启一次以加载新脚本。", 12, Ui.MUTED));
+        col.addView(cPatch);
     }
 
     private void setUpStatus(String s) {
@@ -1851,7 +1869,7 @@ public class MainActivity extends Activity {
     private void showReleaseAssetPicker() {
         if (lastRel == null) return;
         final java.util.List<UpdateManager.AssetInfo> apks = new java.util.ArrayList<>();
-        final String[] labels = new String[lastRel.assets.size()];
+        final String[] labels = new String[apks.size()];
         for (UpdateManager.AssetInfo a : lastRel.assets) {
             if (a.name.endsWith(".apk")) apks.add(a);
         }
@@ -1969,6 +1987,192 @@ public class MainActivity extends Activity {
             startActivity(it);
         } catch (Throwable t) {
             toast("拉起安装器失败：" + t.getMessage() + "（文件在 " + f.getAbsolutePath() + "）");
+        }
+    }
+
+    // ---- Online zip script patch update (v1.0.21, reuses EngineService.applyPatchZip) ----
+    private boolean isPatchZipAsset(UpdateManager.AssetInfo a) {
+        if (a == null || a.name == null) return false;
+        String low = a.name.toLowerCase(java.util.Locale.US);
+        return low.endsWith(".zip") && low.contains("patch");
+    }
+
+    private void setPatchStatus(String s) {
+        final String msg = s == null ? "" : s;
+        prefs().edit().putString("lastPatchResult", msg).apply();
+        runOnUiThread(() -> { if (patchStatusText != null) patchStatusText.setText(msg); });
+    }
+
+    private void checkAndApplyLatestPatchZip(boolean manualPick) {
+        if (upBusy) { toast("正在检查或下载中，如需重来请先点「取消」"); return; }
+        if (manualPick && lastRel != null) {
+            showPatchZipCandidates(lastRel, true);
+            return;
+        }
+        upBusy = true;
+        final int myT = ++upToken;
+        final String proxy = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
+        setUpStatus("正在查询 GitHub 最新 Release 中的脚本补丁 zip…（" + (proxy.isEmpty() ? "直连" : "代理 " + proxy) + "）");
+        new Thread(() -> {
+            try {
+                UpdateManager.ReleaseInfo rel = UpdateManager.fetchLatestRelease(proxy);
+                if (myT != upToken) return;
+                lastRel = rel;
+                setUpNotes(rel.notes);
+                upBusy = false;
+                showPatchZipCandidates(rel, manualPick);
+            } catch (Exception e) {
+                upBusy = false;
+                if (myT != upToken) return;
+                setUpStatus("查询补丁 zip 失败：" + e.getMessage());
+            }
+        }, "rvc-check-patch").start();
+    }
+
+    private void showPatchZipCandidates(final UpdateManager.ReleaseInfo rel, boolean manualPick) {
+        final java.util.List<UpdateManager.AssetInfo> patches = new java.util.ArrayList<>();
+        for (UpdateManager.AssetInfo a : rel.assets) if (isPatchZipAsset(a)) patches.add(a);
+        if (patches.isEmpty()) {
+            String msg = "GitHub 最新版本 " + rel.tag + " 的 Release 中没有找到脚本补丁 zip（文件名形如 RVCMobile-patch-vX.Y.Z.zip）。\n\n若本次更新涉及 Java 界面、权限或原生库，请直接用上方「精简覆盖 APK」更新包。";
+            setPatchStatus(msg);
+            new AlertDialog.Builder(this).setTitle("该版本暂无脚本补丁 zip").setMessage(msg).setPositiveButton("知道了", null).show();
+            return;
+        }
+        if (!manualPick && patches.size() == 1) {
+            confirmStartPatchZip(rel, patches.get(0));
+            return;
+        }
+        if (!manualPick) {
+            // Prefer asset matching the release tag version number.
+            UpdateManager.AssetInfo tagged = null;
+            String noV = rel.tag.startsWith("v") ? rel.tag.substring(1) : rel.tag;
+            for (UpdateManager.AssetInfo a : patches) if (a.name.contains(rel.tag) || a.name.contains(noV)) { tagged = a; break; }
+            if (tagged != null) { confirmStartPatchZip(rel, tagged); return; }
+        }
+        final String[] labels = new String[patches.size()];
+        for (int i = 0; i < patches.size(); i++) {
+            UpdateManager.AssetInfo a = patches.get(i);
+            labels[i] = a.name + (a.size > 0 ? "（" + String.format(java.util.Locale.US, "%.0f", a.size / 1024.0) + " KB）" : "");
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("选择要下载的脚本补丁 zip（Release " + rel.tag + "）");
+        b.setItems(labels, (d, which) -> confirmStartPatchZip(rel, patches.get(which)));
+        b.setNegativeButton("取消", null);
+        b.show();
+    }
+
+    private void confirmStartPatchZip(final UpdateManager.ReleaseInfo rel, final UpdateManager.AssetInfo asset) {
+        if (engine != null && engine.isBusy()) {
+            new AlertDialog.Builder(this).setTitle("引擎正忙，暂不能打补丁")
+                    .setMessage("当前引擎正在执行：「" + engine.getBusyLabel() + "」。为避免覆盖正在使用的脚本导致异常，请先停止当前翻唱/训练任务，再重新点补丁更新。")
+                    .setPositiveButton("知道了", null).show();
+            return;
+        }
+        String sz = asset.size > 0 ? String.format(java.util.Locale.US, "%.1f KB", asset.size / 1024.0) : "大小未知";
+        new AlertDialog.Builder(this)
+                .setTitle("确认在线更新脚本补丁？")
+                .setMessage("来源版本：" + rel.tag + "\n补丁包：" + asset.name + "（" + sz + "）\n\n应用方式：在线下载 zip → 核对官方 SHA256SUMS → App 内逐文件核对 SHA-256 并原子替换 opt/rvc/ 脚本/依赖。\n\n不重装 APK、不弹系统安装器。应用后新启动的翻唱/训练立即生效；正在运行的实时变声请之后手动重启一次。")
+                .setPositiveButton("下载并应用", (d, w) -> startDownloadPatchZip(rel, asset))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void startDownloadPatchZip(UpdateManager.ReleaseInfo rel, UpdateManager.AssetInfo asset) {
+        if (upBusy) { toast("正在检查或下载中，如需重来请先点「取消」"); return; }
+        upBusy = true;
+        final int myT = ++upToken;
+        final String proxy = UpdateManager.normalizeProxyPrefix(gpProxyEdit != null ? gpProxyEdit.getText().toString() : prefs().getString("ghProxyPrefix", ""));
+        final boolean fbDirect = prefs().getBoolean("upProxyFallback", true);
+        final String dlUrl = UpdateManager.applyProxy(asset.url, proxy);
+        setPatchStatus("正在下载脚本补丁：" + asset.name + "\n线路：" + (proxy.isEmpty() ? "直连 GitHub" : ("代理 " + proxy)));
+        new Thread(() -> {
+            File dir = getExternalFilesDir("updates");
+            if (dir == null) dir = new File(getFilesDir(), "updates");
+            if (!dir.exists()) dir.mkdirs();
+            final File out = new File(dir, asset.name);
+            final File part = new File(dir, asset.name + ".part");
+            try {
+                UpdateManager.Progress pg = (done, total) -> {
+                    if (myT != upToken) return;
+                    String s = total > 0
+                            ? String.format(java.util.Locale.US, "正在下载补丁 %s：%d%%（%.0f / %.0f KB）", asset.name, (int) Math.min(100, done * 100L / total), done / 1024.0, total / 1024.0)
+                            : String.format(java.util.Locale.US, "正在下载补丁 %s：已下载 %.1f KB…", asset.name, done / 1024.0);
+                    setUpStatus(s);
+                };
+                try {
+                    UpdateManager.downloadToFile(dlUrl, part, asset.size, pg, () -> myT != upToken);
+                } catch (Exception firstErr) {
+                    if (proxy.isEmpty() || !fbDirect || myT != upToken) throw firstErr;
+                    setPatchStatus("代理下载补丁失败（" + firstErr.getMessage() + "），已按开关自动回退 GitHub 直连重试…");
+                    UpdateManager.downloadToFile(asset.url, part, asset.size, pg, () -> myT != upToken);
+                }
+                if (myT != upToken) { part.delete(); return; }
+
+                setUpStatus("补丁 zip 下载完成，正在核对官方 SHA256SUMS.txt…");
+                String sums = null;
+                for (UpdateManager.AssetInfo a : rel.assets) {
+                    if ("SHA256SUMS.txt".equals(a.name)) {
+                        try { sums = UpdateManager.fetchTextSmall(a.url, () -> myT != upToken); } catch (Exception ignored) {}
+                        if (sums == null && !proxy.isEmpty()) {
+                            try { sums = UpdateManager.fetchTextSmall(UpdateManager.applyProxy(a.url, proxy), () -> myT != upToken); } catch (Exception ignored) {}
+                        }
+                        break;
+                    }
+                }
+                if (sums == null && !rel.fromApi) {
+                    try { sums = UpdateManager.fetchTextSmall(UpdateManager.REPO_URL + "/releases/download/" + rel.tag + "/SHA256SUMS.txt", () -> myT != upToken); } catch (Exception ignored) {}
+                }
+                String expected = UpdateManager.findSha256InSums(sums, asset.name);
+                String actual = UpdateManager.sha256OfFile(part);
+                if (expected != null && !expected.equalsIgnoreCase(actual)) {
+                    part.delete();
+                    throw new java.io.IOException("补丁 zip 的 SHA-256 与官方清单不一致（期望 " + expected + "，实际 " + actual + "），已删除损坏文件");
+                }
+                if (out.exists()) out.delete();
+                if (!part.renameTo(out)) throw new java.io.IOException("补丁临时文件重命名失败");
+                prefs().edit().putString("lastPatchZipPath", out.getAbsolutePath()).apply();
+                if (myT != upToken) return;
+                applyDownloadedPatchZip(out, expected != null);
+            } catch (Exception e) {
+                try { part.delete(); } catch (Throwable ignored) {}
+                if (myT != upToken) return;
+                upBusy = false;
+                setPatchStatus("补丁下载/更新失败：" + e.getMessage());
+            } finally {
+                upBusy = false;
+            }
+        }, "rvc-download-patch").start();
+    }
+
+    private void applySavedPatchZip() {
+        String p = prefs().getString("lastPatchZipPath", "");
+        File f = p.isEmpty() ? null : new File(p);
+        if (f == null || !f.isFile()) { toast("还没有已下载完成的补丁 zip，请先在线下载一个"); return; }
+        applyDownloadedPatchZip(f, true);
+    }
+
+    private void applyDownloadedPatchZip(final File zipFile, boolean hashVerifiedNote) {
+        if (engine == null || !engine.areBundlesExtracted()) {
+            String msg = "补丁 zip 已下载到：" + zipFile.getAbsolutePath() + "\n\n但离线运行环境尚未完成初始化解包，现在写入会在初次解包时被覆盖。请先到「环境」页完成离线初始化，再回来点「应用已下载到本地的补丁 zip」。";
+            setPatchStatus(msg);
+            new AlertDialog.Builder(this).setTitle("环境尚未初始化，补丁已为你保留").setMessage(msg).setPositiveButton("知道了", null).show();
+            return;
+        }
+        if (engine.isBusy()) {
+            new AlertDialog.Builder(this).setTitle("引擎正忙")
+                    .setMessage("当前引擎正在执行「" + engine.getBusyLabel() + "」，请先停止后再点「应用已下载到本地的补丁 zip」。")
+                    .setPositiveButton("知道了", null).show();
+            return;
+        }
+        try {
+            setPatchStatus("正在校验并应用补丁 " + zipFile.getName() + "…");
+            String res = engine.applyPatchZip(Uri.fromFile(zipFile));
+            String full = res + "\n整体包 SHA-256：" + (hashVerifiedNote ? "已通过官方清单核对" : "按包内 manifest 逐文件核对") + "\n提示：下次启动翻唱/训练即使用新脚本；若实时变声正在运行，请到实时变声页停止后重开。";
+            setPatchStatus(full);
+            new AlertDialog.Builder(this).setTitle("zip 脚本补丁更新成功").setMessage(full).setPositiveButton("好的", null).show();
+        } catch (Throwable t) {
+            String msg = "补丁应用失败：" + t.getMessage() + "\n（原有文件仅在单个文件校验通过后才原子替换；如提示中途失败请重新应用完整补丁包）";
+            setPatchStatus(msg);
+            new AlertDialog.Builder(this).setTitle("补丁失败").setMessage(msg).setPositiveButton("关闭", null).show();
         }
     }
 

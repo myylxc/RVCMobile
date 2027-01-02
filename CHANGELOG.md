@@ -1,3 +1,12 @@
+## v1.0.21（versionCode 22，2027-01-02）—— 在线 zip 脚本补丁更新（不重装 APK）
+
+- 「关于」页新增独立卡片「zip 脚本补丁更新」：支持一键在线检查并下载最新 Release 中的脚本补丁 zip（`RVCMobile-patch-vX.Y.Z.zip`），或手动选择该 Release 中其他补丁 zip、选择本地补丁 zip。
+- **下载与校验复用代理与回退体系**：支持自定义/预设 GitHub 代理前缀、「代理失败自动回退直连重试」开关；优先直连拉取官方 `SHA256SUMS.txt` 核对补丁 zip 整体哈希。
+- **应用不弹系统安装器、不重装 APK**：直接调用项目既有补丁引擎 `EngineService.applyPatchZip`（与「环境」页本地导入补丁完全同一套），按 `manifest.json` 逐文件核对 SHA-256 与大小后原子替换 `opt/rvc/` 和 Python `site-packages/` 文件，自动清理旧 `.pyc`，并持久化到 `patch_overlay`（重启与 APK 覆盖后脚本同步不会冲掉补丁脚本）。
+- 安全边界：仅允许补丁白名单目录；若引擎正忙于翻唱/训练等任务会拒绝应用并提示先停止；若离线环境尚未完成初始化解包则保留已下载 zip 并提供「应用已下载的补丁 zip」按钮待初始化后一键补装。补丁中 Java 界面无法修改的部分会在说明中明确提示用精简 APK 更新。
+- 仓库工具 `build_patch.py` 的 `--from-runtime` 扩展为打包 `syncRuntimeScripts` 的全部 9 个运行时脚本。Release 新增第 5 类附件 `RVCMobile-patch-vX.Y.Z.zip` 并纳入官方 `SHA256SUMS.txt`。
+- 顺手修复「手动选择其他 APK 包」弹窗标签数组长度按全部资产分配导致末尾出现空项的小问题。
+
 ## v1.0.20（versionCode 21，2027-01-02）—— 新增「关于」页：作者信息、GitHub 在线检测更新 + 代理加速下载
 
 - **新增第 8 页签「关于」**
